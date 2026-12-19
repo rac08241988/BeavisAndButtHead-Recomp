@@ -106,6 +106,9 @@ fi
 echo "== Generating src/gen =="
 "$PYTHON" "$CLI" generate "${GEN_ARGS[@]}"
 
+echo "== Post-generate hooks =="
+"$PYTHON" tools/post_generate.py
+
 echo
 echo "Done. Build with:"
 echo "  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"
