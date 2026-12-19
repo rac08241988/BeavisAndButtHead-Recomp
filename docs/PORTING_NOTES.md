@@ -4,6 +4,70 @@
 > describes that game's original bring-up, not Beavis and Butt-Head.
 > For this port, start with `README.md` and `rom_identity.txt`.
 
+## Beavis and Butt-Head: AOT coverage (2026-11-27)
+
+The game used to run entirely on the interpreter (only the three vectors were
+known, all `force_lle`). The steps below compile what the game actually runs.
+
+1. **Idle wait.** The NMI wait is `$00:E26D  LDX $61 / CPX $61 / BEQ` (the NMI
+   handler at `$D61E` increments `$61`). It was 55% of all interpreted
+   instructions: the quiescent-wait detector (`interp_bridge.c`, the
+   `auto_quiescent` path the beam frame driver uses) counted every read below
+   `$2000` as a hardware read, so a poll on low WRAM never parked. On a cart
+   without a coprocessor it now keys on volatile reads (MMIO, open bus) only,
+   as the stable-poll detector does. `beam_frame_driver.c` then parks a
+   stable poll or a WAI straight to the next H/V match or the field end
+   instead of one scanline at a time (unchanged for coprocessor carts).
+   Guest state at frames 1500-24000 of the attract route is unchanged apart
+   from stale stack bytes below SP.
+2. **Coverage.** `recomp/tier2_coverage.json` merges captures of the attract
+   route and `scripts/routes/play_l0..3.script` (one per location, from
+   `tools/gen_play_route.py`; l0/l1/l3 were written before Start was dropped
+   from its button mix). `tools/regen.sh` reads it: 487 roots, 521 AOT
+   variants. Within one build two runs are byte-identical; against the
+   interpreter build the timing differs (as expected across builds) and the
+   routes play the same scenes.
+
+Capture more (Git Bash, from a run directory holding the exe and a config with
+`Renderer = software`):
+
+```sh
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy SNESRECOMP_TIER2_CAPTURE=1 SNESRECOMP_COVERAGE_DIR=<dir> ./BeavisAndButtHeadSNESRecomp.exe "<rom>"   --console --script scripts/routes/play_l1.script
+python3 tools/merge_coverage.py recomp/tier2_coverage.json   recomp/tier2_coverage.json <dir>/beavisbutthead/*.json
+bash tools/regen.sh
+```
+
+Playing normally with `SNESRECOMP_TIER2_CAPTURE=1` set captures the same way.
+
+**Stutter (scene loads) and the guest coroutine.** With the routines above
+compiled, a slow host still missed refreshes in scene loads. The cause was
+not missing coverage: compiled code that reached the frame deadline (the tile
+decompressor at `$EA6C`, ...) or called a compiled wait primitive (the frame
+wait `$E26D`, the SPC upload handshakes `$D244`-`$D448`, which check
+`interp_bridge_in_lle_scheduler()`) unwound its whole host call chain, and the
+interpreter ran the rest of every routine on it: 26,000 such unwinds in the
+24,000-frame attract route. `runner/src/guest_coro.c` runs the guest on its
+own thread used as a coroutine: at the deadline compiled code suspends in
+place, the beam driver finishes the field and resumes it with the NMI, which
+the guest takes nested at the suspended block (frame pushed there, handler,
+RTI), then carries on compiled. Interpreted instructions in the attract route:
+30.7M -> 4.9M. Off by default: `SNESRECOMP_GUEST_CORO=1` (or the
+`SNESRECOMP_GUEST_CORO_DEFAULT` compile definition) turns it on. A save-state load or reset drops a
+suspended run (`guest_coro_abort`).
+
+Also for the interpreter itself: a hash filter in front of the quiescent-wait
+ring scan (outcome unchanged) and a
+direct LoROM ROM-read path in `cpu_read8`/`cpu_read16`.
+
+Two more opt-in paths for slow hosts, both with output identical to the serial
+raster: `SNESRECOMP_PPU_THREADS=1..4` draws the PPU's lines on several threads
+(`snes/ppu_mt.h`), and `SNESRECOMP_RASTER_PIPELINE=1` draws frame N while frame
+N+1 runs, at the cost of one frame of display latency.
+
+What stays interpreted: the NMI handler (`I_NMI` is `force_lle`), the SPC700
+upload handshakes (`$D2C3`, `$D353`: `CMP $2143 / BNE`, genuine device polls)
+and code no capture has reached.
+
 
 Verified state of this project plus the engineering log for turning the
 scaffold into a validated playable port. Facts below were produced in this
