@@ -28,6 +28,8 @@ struct SnesModalLayer;
 int DcOptions_DrawModalLayer(const struct SnesModalLayerView *v, struct SnesModalLayer *out);
 /* Once per simulated frame (test hooks). */
 void DcOptions_OnSimFrame(unsigned number);
+/* filter_guest_input: Controls > Swap X/Y. */
+uint32_t DcOptions_FilterInput(uint32_t inputs);
 /* src/dc_default_config.c */
 extern const char kDcDefaultConfigIni[];
 #ifdef __cplusplus

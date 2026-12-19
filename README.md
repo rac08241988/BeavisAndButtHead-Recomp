@@ -20,10 +20,14 @@ Options menu, but see [Known limitations](#known-limitations).
 - Full shader set: the complete libretro slang preset pack (258 entries) run
   through librashader, plus the libretro GLSL presets. CRT, scanline, LCD,
   smoothing and xBR/xBRZ scalers. **Shaders only work on Vulkan and OpenGL.**
-- Opt-in **16:9 widescreen** in Options > Video (default Off keeps 4:3 with side art).
-  16:9 shows extra stage beside the original 256-column view. Title, menus and
-  any scene whose edges would glitch fall back to side art. The widescreen path
-  is capped at 1080p and 60 fps.
+- **Widescreen and ultrawide** in Options > Video: Off, 16:10, 16:9 (the
+  default on a first run), 21:9, 32:9 and 48:9. Stages show more of the level,
+  with enemies, objects and props out to the picture's edge. Title, menus and
+  cutscenes keep black side bars. Output is capped at 1080 lines and 60 fps.
+- **CPU overclock** in Options > System (Off, 150%, 200%; default 200%): busy
+  scenes no longer slow down. Game speed is unchanged.
+- **Cheats** tab: infinite health, no enemy hits, 99 lives, and a jump to the
+  start of any stage.
 - 120 Hz motion option (game logic stays at 60 Hz; widescreen locks presentation
   to 60 fps), save states (10 quick slots plus a browser), rewind,
   turbo, recording, fullscreen and window scaling.
@@ -69,6 +73,8 @@ View/Back button, which is SNES Select.
 | SNES A / B / X / Y | B / A / Y / X | X / Z / S / A |
 | SNES L / R | LB / RB | C / V |
 | Start / Select | Menu (Start) / View (Select) | Enter / Right Shift |
+| Run (SNES X) / swap character (SNES Select) | LT / RT | - |
+| Load / save the selected state slot | L3 / R3 | - |
 | Options menu (pauses the game) | Guide | F12 or Esc |
 | Menu: move / change / confirm / back | D-pad / Left-Right / A / B | Arrows / Left-Right / Enter or Space / Backspace or Esc |
 | Menu: previous / next tab | LB / RB | Q / E (or Tab, PgUp / PgDn) |
@@ -86,9 +92,10 @@ View/Back button, which is SNES Select.
 | Show performance / toggle renderer | - | F / R |
 | Start/stop a recording | - | Alt+R |
 
-The gameplay pad map is positional: SNES B = Xbox A, SNES Y = Xbox X,
-SNES A = Xbox B, SNES X = Xbox Y. The Options menu reads the pad only while
-it is open; gameplay input is never re-routed.
+The gameplay pad map is positional: SNES B = Xbox A, SNES Y = Xbox X, SNES A =
+Xbox B, SNES X = Xbox Y. Controls > Swap X/Y buttons trades X and Y for both
+players. LT and RT keep any binding of their own in `config.ini`. The Options
+menu reads the pad only while it is open; gameplay input is never re-routed.
 
 ## Shaders
 
@@ -117,14 +124,15 @@ The project owner's PC:
 
 ## Known limitations
 
-- **Runs on the interpreter for now.** No native (ahead-of-time) code is
-  generated yet: every routine runs on the framework's interpreter tier. It
-  plays, but it is not the fast path yet.
-- **Widescreen is opt-in.** Options > Video > Widescreen defaults to Off (4:3
-  with side art). 16:9 widens stage gameplay; title, menus and any scene whose
-  edges would show garbage tiles stay on side art. Sprites the original game
-  culls at the 256-column edge can still pop in at the new edges (there is no
-  generated-code cull hook for this title yet).
+- **Partly interpreted.** `tools/regen.sh` compiles ahead of time the
+  routines found by the committed coverage (`recomp/tier2_coverage.json`:
+  attract mode plus play in all four locations, 521 routines). Code no
+  capture has reached, the NMI handler and the sound-upload handshakes still
+  run on the interpreter. Fold new captures in to widen it (see
+  `docs/PORTING_NOTES.md`, "Beavis and Butt-Head: AOT coverage").
+- **Widescreen keeps the game's own walls.** The player still stops at the
+  4:3 screen's edges while the camera is held for an encounter, because the
+  enemies' attack ranges are tied to them.
 - **No battery save.** The cartridge has no SRAM (the game uses passwords),
   so there is no in-game save to keep; use the passwords or save states.
   Save states come from the template and have not been fully re-tested here.

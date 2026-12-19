@@ -224,7 +224,7 @@ static void DcComputeViewport(int frame_w, int frame_h, int drawable_w,
         g_config.ignore_aspect_ratio, false, viewport);
 }
 
-static const char *const kCdWidescreenLabels[] = {"Off", "16:9"};
+static const char *const kCdWidescreenLabels[] = {"Off", "16:10", "16:9", "21:9", "32:9", "48:9"};
 static int g_cd_ws_seeded = -1;
 static int DcLauncherWidescreenGet(void) {
     g_cd_ws_seeded = DcWidescreenSetting_Get();
@@ -278,14 +278,15 @@ static const SnesDesktopHostGame kGameHost = {
      * restart and resume at the same moment. */
     .in_game_launcher    = 1,
     .aspect_labels        = kCdWidescreenLabels,
-    .num_aspect_labels    = 2,
+    .num_aspect_labels    = 6,
     .aspect_setting_label = "Widescreen",
     .aspect_setting_help  =
-        "Off keeps the 4:3 picture with side art. 16:9 shows extra stage "
-        "beside the original view; scenes whose edges would glitch stay on "
-        "side art. Capped at 1080p and 60 fps.",
+        "Off keeps the 4:3 picture with side art. 16:9, 21:9 and 32:9 show "
+        "extra stage beside the original view; menus and cutscenes keep black "
+        "side bars. Capped at 1080 lines and 60 fps.",
     .aspect_get           = DcLauncherWidescreenGet,
     .aspect_set           = DcLauncherWidescreenSet,
+    .filter_guest_input   = DcOptions_FilterInput,
 #ifdef RECOMP_LAUNCHER
     .configure_launcher   = BbConfigureLauncher,
 #endif

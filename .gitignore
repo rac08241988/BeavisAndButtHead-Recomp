@@ -50,3 +50,6 @@ docs/WIDESCREEN.md
 /shaders/
 /rom/
 /cmake/llvm-mingw.cmake
+
+# Portable build tools the setup wizard downloads
+/toolchain/

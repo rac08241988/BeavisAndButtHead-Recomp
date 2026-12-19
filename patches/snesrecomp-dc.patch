@@ -528,8 +528,340 @@ index 13040e4..cdfac32 100644
      gi->prepare_busy_status = "Generating sources…";
      gi->prepare_success_status = "Sources ready — building…";
  
+diff --git a/runner/runner.cmake b/runner/runner.cmake
+index 4a5117b..73cd33c 100644
+--- a/runner/runner.cmake
++++ b/runner/runner.cmake
+@@ -215,6 +215,7 @@ set(SNESRECOMP_RUNNER_SOURCES
+     ${SNESRECOMP_RUNNER_ROOT}/src/rom_patch.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/generic_frame_driver.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/beam_frame_driver.c
++    ${SNESRECOMP_RUNNER_ROOT}/src/guest_coro.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/content_variant.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/variant_selector.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/cpu_trace.c
+@@ -241,6 +242,7 @@ set(SNESRECOMP_RUNNER_SOURCES
+     ${SNESRECOMP_RUNNER_ROOT}/src/snes/msu1.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/snes/color_lut.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/snes/ppu.c
++    ${SNESRECOMP_RUNNER_ROOT}/src/snes/ppu_mt.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/snes/ppu_legacy.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/snes/sa1.c
+     ${SNESRECOMP_RUNNER_ROOT}/src/snes/sdd1.c
+diff --git a/runner/src/beam_frame_driver.c b/runner/src/beam_frame_driver.c
+index 4746d0c..e02eb43 100644
+--- a/runner/src/beam_frame_driver.c
++++ b/runner/src/beam_frame_driver.c
+@@ -6,6 +6,7 @@
+  * STOP raises an IRQ that starts the next GSU task. Measured against Mesen2
+  * (tools/mesen_scene, irq_log=1): 2-4 IRQs per field at those lines. Each
+  * rule below is a way the scaffold's earlier driver broke that chain. */
++#include "snes/ppu_mt.h"
+ #include "beam_frame_driver.h"
+ 
+ #include <stdbool.h>
+@@ -13,6 +14,7 @@
+ 
+ #include "common_cpu_infra.h"
+ #include "common_rtl.h"
++#include "guest_coro.h"
+ #include "cpu_state.h"
+ #include "snes/cart.h"
+ #include "snes/cx4.h"
+@@ -75,6 +77,15 @@ static bool cart_irq_pending(void) {
+   return false;
+ }
+ 
++/* A coprocessor that runs on the master clock and can raise IRQs or change
++ * what the CPU polls while it is parked: parked time must then be stepped in
++ * small slices so its events are seen near when they happen. */
++static bool cart_has_clocked_coprocessor(void) {
++  const Cart *cart = g_snes->cart;
++  return cart && (cart->superfx || cart->cx4 || cart->dsp1 || cart->sdd1 ||
++                  cart->sa1);
++}
++
+ static bool irq_line_asserted(void) {
+   return g_snes->inIrq || cart_irq_pending();
+ }
+@@ -99,7 +110,25 @@ static void advance_parked(uint64_t until) {
+   cart_sync_coprocessors(g_snes->cart, g_cpu.master_cycles);
+ }
+ 
++/* Run the guest from the resume point, or continue a coroutine run parked at
++ * the last deadline (guest_coro.h). */
++static void run_guest(void) {
++  if (guest_coro_enabled())
++    guest_coro_run(s_resume_pc);
++  else
++    (void)interp_bridge_run_until_quiescent(&g_cpu, s_resume_pc);
++}
++
+ static void run_interrupt(uint32_t vector, uint64_t deadline) {
++  if (guest_coro_suspended()) {
++    /* The coroutine takes it where it stopped, then carries on until its next
++     * deadline: the handler runs nested in the guest, as on the CPU. */
++    interp_bridge_set_master_deadline(deadline);
++    guest_coro_interrupt(vector, g_snes->inNmi);
++    interp_bridge_set_master_deadline(0);
++    update_resume_pc();
++    return;
++  }
+   /* The beam keeps running through the handler, as on hardware. A held beam
+    * cannot satisfy a handler that polls it -- Doom's reads OPVCT to choose its
+    * split, then waits for H-blank -- and the handler spins to the step cap.
+@@ -160,6 +189,7 @@ void snes_beam_frame_driver_run_frame(void) {
+   while (g_cpu.master_cycles < frame_end && slices++ < BFD_MAX_SLICES_PER_FIELD) {
+     uint64_t next;
+     uint32_t to_irq;
++    bool parked_on_poll = false;
+ 
+     /* WAI halts the CPU until an interrupt line asserts -- NMI (next field),
+      * a raster match or a coprocessor IRQ. With I set the IRQ wakes it
+@@ -171,11 +201,12 @@ void snes_beam_frame_driver_run_frame(void) {
+       s_wai_halted = false;
+     if (!s_wai_halted && !irq_wanted()) {
+       interp_bridge_set_master_deadline(frame_end);
+-      (void)interp_bridge_run_until_quiescent(&g_cpu, s_resume_pc);
++      run_guest();
+       interp_bridge_set_master_deadline(0);
+       update_resume_pc();
+       if (interp_bridge_lle_took_wai())
+         s_wai_halted = true;
++      parked_on_poll = interp_bridge_lle_took_quiescent() != 0;
+     }
+     /* Past the boundary, an interrupt belongs to the next frame. Delivering
+      * one with the deadline already spent made the handler yield on its first
+@@ -206,9 +237,19 @@ void snes_beam_frame_driver_run_frame(void) {
+     to_irq = snes_master_clocks_until_irq(g_snes);
+     if (to_irq)
+       to_irq += 1;
+-    if (to_irq == 0 || to_irq > BFD_MASTER_CYCLES_PER_LINE)
+-      to_irq = BFD_MASTER_CYCLES_PER_LINE;
+-    next = g_cpu.master_cycles + to_irq;
++    if (cart_has_clocked_coprocessor() ||
++        !(s_wai_halted || parked_on_poll)) {
++      if (to_irq == 0 || to_irq > BFD_MASTER_CYCLES_PER_LINE)
++        to_irq = BFD_MASTER_CYCLES_PER_LINE;
++      next = g_cpu.master_cycles + to_irq;
++    } else {
++      /* No coprocessor: while the CPU is parked nothing can wake it before the
++       * next H/V match (or, with none armed, the next field's NMI). Stepping a
++       * line at a time re-entered the interpreter 262 times a field only to
++       * re-detect the same poll -- the dominant cost of a title whose vblank
++       * wait is a RAM poll (Beavis and Butt-Head's `CPX $61 / BEQ`). */
++      next = to_irq ? g_cpu.master_cycles + to_irq : frame_end;
++    }
+     if (next > frame_end)
+       next = frame_end;
+     advance_parked(next);
+@@ -245,6 +286,13 @@ void snes_beam_frame_driver_draw_ppu_frame_observed(
+    * the beam must not also step it from inside guest register writes. */
+   snes_set_hdma_beam_enabled(g_snes, false);
+   ppu_rasterRenderBegin(g_ppu);
++  /* Parallel raster (ppu_mt.h): replay without drawing, capturing each
++   * line's state, then draw the lines on several threads. A field that
++   * writes VRAM/OAM mid-replay is replayed again serially from here. */
++  bool mt = ppu_mt_begin(g_ppu);
++  Dma dma_before;
++  if (mt) dma_before = *g_snes->dma;
++replay:
+   dma_initHdma(g_snes->dma);
+   /* Hardware's V=0 init also performs each channel's first transfer before
+    * any visible pixel. */
+@@ -256,16 +304,29 @@ void snes_beam_frame_driver_draw_ppu_frame_observed(
+     ppu_rasterApplyLine(g_ppu, line - 1);
+     if (ppu_rasterTakeHdmaen(&hdmaen))
+       dma_startDma(g_snes->dma, hdmaen, true);
+-    ppu_runLine(g_ppu, line);
++    if (mt) {
++      ppu_lineBegin(g_ppu, line);
++      ppu_mt_capture(g_ppu, line);
++    } else {
++      ppu_runLine(g_ppu, line);
++    }
+     if (observer)
+       observer(g_ppu, (unsigned)line, context);
+     /* HDMA runs in the H-blank after this line; it lands on the next. */
+     dma_doHdma(g_snes->dma);
+   }
++  if (mt && !ppu_mt_finish(g_ppu, 1, 224)) {
++    ppu_mt_restore(g_ppu);
++    *g_snes->dma = dma_before;
++    ppu_rasterRenderBegin(g_ppu);
++    mt = false;
++    goto replay;
++  }
+   ppu_rasterRenderEnd(g_ppu);
+ }
+ 
+ void snes_beam_frame_driver_reset(void) {
++  guest_coro_abort();
+   s_resume_pc = 0;
+   s_wai_halted = false;
+ }
+@@ -278,6 +339,8 @@ void snes_beam_frame_driver_reset(void) {
+  * s_resume_pc at 0, so the next frame took the reset-vector boot path and
+  * clobbered the loaded machine. */
+ void snes_beam_frame_driver_state_loaded(uint32_t resume_pc24) {
++  /* A parked coroutine run belongs to the timeline the load replaced. */
++  guest_coro_abort();
+   if (resume_pc24)
+     s_resume_pc = resume_pc24;
+   else if (!s_resume_pc) {
+diff --git a/runner/src/common_cpu_infra.c b/runner/src/common_cpu_infra.c
+index 2d1f2e0..7b6b996 100644
+--- a/runner/src/common_cpu_infra.c
++++ b/runner/src/common_cpu_infra.c
+@@ -895,7 +895,11 @@ void snes_refresh_charge(void) {
+   }
+   uint64_t delta = m - g_refresh_charged_upto;
+   s_refresh_phase += delta;
+-  uint64_t lines = s_refresh_phase / 1364u;
++  /* Usually under a line: skip the division (a library call for a 64-bit
++   * operand on 32-bit ARM, and this runs at every compiled loop header). */
++  uint64_t lines = s_refresh_phase < 1364u ? 0u
++      : s_refresh_phase <= UINT32_MAX ? (uint32_t)s_refresh_phase / 1364u
++      : s_refresh_phase / 1364u;
+   if (lines > 4096u) {            /* teleport, not execution */
+     s_refresh_phase = 0;
+     g_refresh_charged_upto = m;
+@@ -1048,6 +1052,12 @@ void WatchdogCheck(void) {
+     g_watchdog_tripped = 1;
+     { extern int snes_frame_counter;
+       debug_server_profile_latch(snes_frame_counter); }
++    {
++      /* The jmp_buf belongs to the host thread's RtlRunFrame; a guest
++       * coroutine (guest_coro.h) cannot jump there. */
++      extern int guest_coro_on_guest_thread(void);
++      if (guest_coro_on_guest_thread()) return;
++    }
+     longjmp(g_watchdog_jmp, 1);
+   }
+ }
+diff --git a/runner/src/common_rtl.c b/runner/src/common_rtl.c
+index 0b5d8fb..cbea851 100644
+--- a/runner/src/common_rtl.c
++++ b/runner/src/common_rtl.c
+@@ -319,7 +319,7 @@ static uint64_t fp_fnv1a(const uint8_t *p, size_t n) {
+  * v8: multitap chunk (seats, IOBit lines, per-bank shift counters, latched
+  *     automatic-read words). Older files load with no multitap configured,
+  *     which is the pre-multitap two-pad machine exactly. */
+-#define RTL_SAV_VERSION 10u /* RDNMI pending latch; v9 added Super FX state. */
++#define RTL_SAV_VERSION 11u /* DSP blob host-independent; v10 RDNMI latch; v9 Super FX. */
+ /* 4 and 5 described a Snes tail layout this struct no longer has; see
+  * snes_saveload(). Loading one would mis-map the interrupt fields, so
+  * they are rejected by the header check instead. */
+@@ -933,6 +933,9 @@ bool RtlSaveSnapshot(const char *filename) {
+   return !fs.error && close_ok;
+ }
+ 
++/* Set while a rollback (run-ahead, netplay) restores a snapshot. */
++static bool s_in_rollback_load;
++
+ bool RtlLoadSnapshot(const char *filename) {
+   if (g_rtl_game_info && g_rtl_game_info->snapshot_allowed &&
+       !g_rtl_game_info->snapshot_allowed()) return false;
+@@ -997,6 +1000,10 @@ bool RtlLoadSnapshot(const char *filename) {
+    * game one hook to rebuild it against the freshly restored WRAM. */
+   if (g_rtl_game_info && g_rtl_game_info->on_state_loaded)
+     g_rtl_game_info->on_state_loaded(hdr[1]);
++  /* After the hook: it restores the HDMAEN shadow the snapshot records.
++   * Not for a rollback (run-ahead, netplay), whose journal handling is its
++   * own and is left as it was. */
++  if (!s_in_rollback_load) ppu_rasterResync(g_snes->ppu);
+   ++s_state_generation;
+   return true;
+ }
+@@ -1078,6 +1085,8 @@ bool RtlLoadSnapshotFromMemory(const void *data, size_t size) {
+   PpuResetWidescreenOamHistory(g_snes->ppu);
+   if (g_rtl_game_info && g_rtl_game_info->on_state_loaded)
+     g_rtl_game_info->on_state_loaded(hdr[1]);
++  /* After the hook: it restores the HDMAEN shadow the snapshot records. */
++  ppu_rasterResync(g_snes->ppu);
+   ++s_state_generation;
+   return true;
+ }
+@@ -1438,7 +1447,9 @@ bool RtlRollbackLoadFromMemory(const void *data, size_t size) {
+    * was on, and said so once per frame in the log. Netplay rollback had the
+    * same shape waiting for it. Keep the counter across the load. */
+   { const uint64_t generation = s_state_generation;
++    s_in_rollback_load = true;
+     ok = RtlLoadSnapshotFromMemory(data, guest);
++    s_in_rollback_load = false;
+     s_state_generation = generation; }
+ 
+   /* The game's execution position goes back BEFORE the residue is applied and
+diff --git a/runner/src/cpu_state.c b/runner/src/cpu_state.c
+index 57fe6bc..f10860b 100644
+--- a/runner/src/cpu_state.c
++++ b/runner/src/cpu_state.c
+@@ -421,9 +421,30 @@ static uint16 cpu_latch_read16(CpuState *cpu, uint16 value) {
+     return value;
+ }
+ 
++/* Plain LoROM (no coprocessor): $8000-$FFFF of every bank but $7E/$7F is ROM,
++ * at the offset cart_getRomPtr computes. Every other window (WRAM mirror,
++ * MMIO, SRAM, coprocessor ports) lies below $8000. The interpreter fetches
++ * each opcode byte through here, so the generic chain below (WRAM, MMIO,
++ * coprocessor windows, SRAM, RomPtr, cart_getRomPtr) was a measured cost on
++ * 32-bit ARM. NULL when the fast path does not apply. */
++static inline const uint8 *cpu_lorom_rom_ptr(uint8 bank, uint16 addr) {
++    const Cart *cart;
++    if (addr < 0x8000 || (bank & 0x7E) == 0x7E || !g_snes) return NULL;
++    cart = g_snes->cart;
++    if (!cart || cart->type != CART_LOROM || !cart->rom || cart->romSize <= 0)
++        return NULL;
++    uint32_t off = ((uint32_t)(bank & 0x7f) << 15) | (addr & 0x7fff);
++    return &cart->rom[off < (uint32_t)cart->romSize ? off
++                                                    : off % (uint32_t)cart->romSize];
++}
++
+ uint8 cpu_read8(CpuState *cpu, uint8 bank, uint16 addr) {
+     if (g_snes && g_snes->cart)
+         cart_note_cpu_bus(g_snes->cart, bank, addr);
++    {
++        const uint8 *rom = cpu_lorom_rom_ptr(bank, addr);
++        if (rom) return cpu_latch_read8(cpu, *rom);
++    }
+     int off = cpu_wram_offset(bank, addr);
+     if (off >= 0) return cpu_latch_read8(cpu, cpu->ram[off]);
+     if (is_hw_reg(bank, addr)) {
+@@ -458,6 +479,14 @@ uint8 cpu_read8(CpuState *cpu, uint8 bank, uint16 addr) {
+ uint16 cpu_read16(CpuState *cpu, uint8 bank, uint16 addr) {
+     if (g_snes && g_snes->cart)
+         cart_note_cpu_bus(g_snes->cart, bank, addr);
++    if (addr != 0xFFFF) {   /* the high byte stays in ROM */
++        const uint8 *lo = cpu_lorom_rom_ptr(bank, addr);
++        const uint8 *hi = lo ? cpu_lorom_rom_ptr(bank, (uint16)(addr + 1)) : NULL;
++        if (hi) {
++            cpu->open_bus = *lo;
++            return cpu_latch_read16(cpu, (uint16)*lo | ((uint16)*hi << 8));
++        }
++    }
+     int off = cpu_wram_offset(bank, addr);
+     if (off >= 0) {
+         /* A 16-bit guest access wraps its high-byte address within the same
+diff --git a/runner/src/cpu_trace.h b/runner/src/cpu_trace.h
+index 086e8be..c6f6470 100644
+--- a/runner/src/cpu_trace.h
++++ b/runner/src/cpu_trace.h
+@@ -1313,8 +1313,11 @@ void cpu_trace_dump_wram(const char *tag, int scan_n);
+ 
+ #else  /* SNESRECOMP_TRACE = 0 */
+ 
+-static inline void cpu_trace_block(CpuState *cpu, uint32_t pc24)            { (void)cpu; (void)pc24; }
+-static inline void cpu_trace_func_entry(CpuState *cpu, uint32_t pc24, const char *name) { (void)cpu; (void)pc24; (void)name; }
++/* The last compiled block entered: where a guest-coroutine suspension at the
++ * next deadline check resumes (guest_coro.h). */
++extern uint32_t g_aot_block_pc24;
++static inline void cpu_trace_block(CpuState *cpu, uint32_t pc24)            { (void)cpu; g_aot_block_pc24 = pc24; }
++static inline void cpu_trace_func_entry(CpuState *cpu, uint32_t pc24, const char *name) { (void)cpu; g_aot_block_pc24 = pc24; (void)name; }
+ static inline void cpu_trace_event(CpuState *cpu, uint32_t pc24, uint8_t et,
+                                    uint8_t e0, uint16_t e1)                 { (void)cpu; (void)pc24; (void)et; (void)e0; (void)e1; }
+ static inline void cpu_trace_db_change(CpuState *cpu, uint32_t pc24, uint8_t o,
 diff --git a/runner/src/desktop/config.h b/runner/src/desktop/config.h
-index 3bd47d1..f75a6b0 100644
+index 3bd47d1..522233f 100644
 --- a/runner/src/desktop/config.h
 +++ b/runner/src/desktop/config.h
 @@ -167,6 +167,9 @@ typedef struct Config {
@@ -542,6 +874,16 @@ index 3bd47d1..f75a6b0 100644
  
    // Which players have keyboard controls
    uint8 has_keyboard_controls;
+@@ -209,6 +212,9 @@ void ConfigReloadKeyMap(const char *filename);
+ // rebuilt; every scalar setting, EnableGamepadN and the deadzone included,
+ // keeps its live value.
+ void ConfigReloadGamepadMap(const char *filename);
++/* Title default for the analog triggers (see mmx_config.c); -1 = none.
++ * Kept across ConfigReloadGamepadMap. */
++void ConfigSetTriggerDefaults(int l2_snes_button, int r2_snes_button);
+ /* True when ParseConfigFile read a [KeyMap] line that carried a former
+  * generated default and mapped it to the current one; WriteConfigFile then
+  * rewrites that line. The host writes the file once when this is set. */
 diff --git a/runner/src/desktop/glsl_shader.c b/runner/src/desktop/glsl_shader.c
 index 54f2464..8a5df82 100644
 --- a/runner/src/desktop/glsl_shader.c
@@ -715,7 +1057,7 @@ index f4adb2f..efbafdf 100644
  
  typedef struct GlslShader {
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 254dda5..2d24ceb 100644
+index 254dda5..dbe1829 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
 @@ -18,6 +18,7 @@
@@ -726,7 +1068,33 @@ index 254dda5..2d24ceb 100644
  
  #include "debug_server.h"
  #include "desktop/sdl_compat.h"
-@@ -409,6 +410,15 @@ static int g_rewind_hotkey;
+@@ -42,6 +43,7 @@
+ #include "host_clock.h"
+ 
+ #include "snes/ppu.h"
++#include "snes/ppu_mt.h"
+ #include "snes/msu1.h"
+ #include "snes/apu.h"
+ #include "snes/dsp.h"
+@@ -186,7 +188,16 @@ struct SpcPlayer *g_spc_player;
+  * renderer needs a stable target for the whole field (and the raster IRQ
+  * runs guest code in the middle of it). Sized for the runner's maximum
+  * side-space budget. */
+-static uint8_t g_my_pixels[kPpuBufWidth * 4 * 240];
++/* Two frame buffers. g_my_pixels is the latest COMPLETE frame (what is
++ * presented, dumped and thumbnailed); g_draw_pixels is where the PPU draws.
++ * Without the pipelined raster they are the same buffer. With it, frame N
++ * is drawn into the other one by the raster workers while the guest runs
++ * frame N+1, and RasterSettle() makes it the complete frame. */
++static uint8_t g_pixels[2][kPpuBufWidth * 4 * 240];
++static uint8_t *g_my_pixels = g_pixels[0];
++static uint8_t *g_draw_pixels = g_pixels[0];
++static bool g_raster_inflight;
++static unsigned g_inflight_number;
+ 
+ extern uint8_t g_ram[0x20000];
+ 
+@@ -409,6 +420,15 @@ static int g_rewind_hotkey;
  static int g_record_hotkey;   /* start/stop a recording */
  static uint32 g_last_inputs;  /* pad state of the frame being recorded */
  static int g_open_launcher_hotkey;   /* in_game_launcher only */
@@ -742,7 +1110,125 @@ index 254dda5..2d24ceb 100644
  static uint64_t g_state_generation;
  
  /* The last field actually presented, kept so an overlay can freeze the guest
-@@ -1932,6 +1942,128 @@ static void OverlaySelftestPadTick(unsigned pump) {
+@@ -601,9 +621,9 @@ static void PreparePpuFrame(void) {
+    * PPU never saw, so those ports always ran the reference rasteriser. */
+   uint32 flags = g_ppu_render_flags;
+   if (g_ws_active) flags |= kPpuRenderFlags_NewRenderer;
+-  PpuBeginDrawing(g_ppu, g_my_pixels,
++  PpuBeginDrawing(g_ppu, g_draw_pixels,
+                   (g_game->native_widescreen ? fw : 256) * 4, flags);
+-  PpuSetExtraSpace(g_ppu, (uint8)g_ws_extra);
++  PpuSetExtraSpace(g_ppu, (uint16_t)g_ws_extra);
+ }
+ 
+ // --- Scripted input ---
+@@ -763,6 +783,7 @@ static ScriptEntry *NewScriptEntry(int *cap) {
+  *   press <buttons> [N]     hold a+b+... for N frames (default 1)
+  *                           prefix P2 buttons with p2:, e.g. right+p2:right
+  *   loadstate N             load save-state slot N
++ *   savestate N             save to save-state slot N
+  *   reset                   the Reset hotkey's console reset
+  *   turbo on|off            change the held-Turbo state at this frame boundary
+  *   poke <addr> <hex>       write WRAM bytes for one frame
+@@ -809,11 +830,14 @@ static void LoadScript(const char *path) {
+       e->mask = kScriptTurbo | (strcmp(arg1, "on") == 0 ? 1u : 0u);
+       e->wait_frames = pending_wait;
+       pending_wait = 0;
+-    } else if (strcmp(cmd, "loadstate") == 0) {
++    } else if (strcmp(cmd, "loadstate") == 0 || strcmp(cmd, "savestate") == 0) {
+       int slot = 0;
+       sscanf(line, "%*s %d", &slot);
+       ScriptEntry *e = NewScriptEntry(&cap);
+-      e->mask = kScriptLoadState | (slot & 0xF);
++      /* 0x10 within the slot field marks a save (the low bits carry the slot,
++       * not buttons, for this entry kind). */
++      e->mask = kScriptLoadState | (slot & 0xF) |
++                (strcmp(cmd, "savestate") == 0 ? 0x10u : 0u);
+       e->hold_frames = 1;
+       e->wait_frames = pending_wait;
+       pending_wait = 0;
+@@ -924,7 +948,9 @@ static bool ScriptCondHolds(const ScriptEntry *e) {
+   return (v == e->cond_value) != (e->cond_ne != 0);
+ }
+ 
++static void RasterSettle(void);
+ static void ScriptDump(const char *tag, unsigned frame) {
++  RasterSettle();
+   const char *dir = getenv("SNESRECOMP_DUMP_DIR");
+   const int pitch = (g_game->native_widescreen ? g_snes_width : 256) * 4;
+   int rc = snes_state_dump(dir ? dir : "", tag, g_my_pixels, pitch, g_ws_extra,
+@@ -985,6 +1011,10 @@ static uint32 TickScript(void) {
+     if (g_script_counter > 0) {
+       g_script_counter--;
+       if (e->mask & kScriptLoadState) {
++        if (e->mask & 0x10u) {
++          RasterSettle(); RtlSaveLoad(kSaveLoad_Save, e->mask & 0xF);
++          return 0;
++        }
+         RtlSaveLoad(kSaveLoad_Load, e->mask & 0xF);
+         GameReset();
+         return 0;
+@@ -1108,12 +1138,58 @@ static SDL_HitTestResult HitTestCallback(SDL_Window *win, const SDL_Point *pt, v
+  * simulated frame even when that frame is not presented, and never for an
+  * interpolated present. The game's draw_ppu_frame runs guest code (the
+  * raster IRQ), which is why nothing else in this file may call it. */
++/* Pipelined raster (SNESRECOMP_RASTER_PIPELINE=1, or the build default
++ * SNESRECOMP_RASTER_PIPELINE_DEFAULT): the field just simulated is drawn by
++ * the raster workers while the guest runs the next one, so a busy frame
++ * costs max(guest, raster) instead of their sum -- one frame of extra
++ * display latency. Off whenever something needs this frame's picture
++ * synchronously: netplay, run-ahead and rewind (which thumbnails every
++ * frame). */
++static bool RasterPipelineWanted(void) {
++  static int on = -1;
++  if (on < 0) {
++#ifdef SNESRECOMP_RASTER_PIPELINE_DEFAULT
++    on = SNESRECOMP_RASTER_PIPELINE_DEFAULT ? 1 : 0;
++#else
++    on = 0;
++#endif
++    const char *e = getenv("SNESRECOMP_RASTER_PIPELINE");
++    if (e && *e) on = *e != '0';
++    if (on) fprintf(stderr, "[raster] pipelined: frame N is drawn while frame N+1 runs\n");
++  }
++  return on && !g_netplay_session && g_config.run_ahead == 0 && !snes_rewind_enabled();
++}
++
++/* Collect the frame the workers are drawing (if any): finish it with the
++ * game's post-raster hook and make it the complete frame. Called before the
++ * next raster and before anything reads the picture (dumps, saves). */
++static void RasterSettle(void) {
++  if (!g_raster_inflight) return;
++  ppu_mt_join(g_ppu);
++  g_raster_inflight = false;
++  if (g_game->end_sim_frame) g_game->end_sim_frame(g_draw_pixels, g_inflight_number);
++  g_my_pixels = g_draw_pixels;
++}
++
+ static void CaptureSimulationFrame(unsigned number) {
++  RasterSettle();
++  const bool pipe = RasterPipelineWanted();
++  ppu_mt_set_pipeline(pipe);
++  /* Draw into the buffer that is not on screen (pipelined), or straight
++   * into the one that is. */
++  g_draw_pixels = pipe ? (g_my_pixels == g_pixels[0] ? g_pixels[1] : g_pixels[0])
++                       : g_my_pixels;
+   PreparePpuFrame();
+   if (g_game->begin_sim_frame) g_game->begin_sim_frame(number);
+   if (g_rtl_game_info && g_rtl_game_info->draw_ppu_frame)
+     g_rtl_game_info->draw_ppu_frame();
+-  if (g_game->end_sim_frame) g_game->end_sim_frame(g_my_pixels, number);
++  if (ppu_mt_pending()) {
++    g_raster_inflight = true;
++    g_inflight_number = number;
++    return;
++  }
++  if (g_game->end_sim_frame) g_game->end_sim_frame(g_draw_pixels, number);
++  g_my_pixels = g_draw_pixels;
+ }
+ 
+ #if defined(SNESRECOMP_NET_ROLLBACK)
+@@ -1932,6 +2008,128 @@ static void OverlaySelftestPadTick(unsigned pump) {
   * shapes: the save-state browser is an opaque full-rect panel, the rewind
   * filmstrip belongs across the bottom third of the frame, annotating the
   * moment it describes. */
@@ -871,7 +1357,7 @@ index 254dda5..2d24ceb 100644
  static void PresentFrozenWithOverlay(void) {
    const uint32_t *panel = NULL;
    int pw = 0, ph = 0;
-@@ -2284,10 +2416,16 @@ static SDL_Renderer *g_renderer;
+@@ -2284,10 +2482,16 @@ static SDL_Renderer *g_renderer;
  static SDL_Texture *g_texture;
  static SDL_Rect g_sdl_renderer_rect;
  static SDL_Rect g_sdl_present_rect;
@@ -889,7 +1375,7 @@ index 254dda5..2d24ceb 100644
      fprintf(stderr, "Warning: Shaders are supported only with the OpenGL backend\n");
  
    /* SDL3 dropped the renderer flags argument (software vs accelerated is
-@@ -2367,16 +2505,82 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
+@@ -2367,16 +2571,82 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
                                     (void **)pixels, pitch)) {
      printf("Failed to lock texture: %s\n", SDL_GetError());
      *pixels = NULL;
@@ -975,7 +1461,7 @@ index 254dda5..2d24ceb 100644
    SDL_RenderPresent(g_renderer);
  }
  
-@@ -2816,6 +3020,8 @@ static void LauncherSeed(RecompLauncherCSettings *ls, RecompLauncherCGameInfo *g
+@@ -2816,6 +3086,8 @@ static void LauncherSeed(RecompLauncherCSettings *ls, RecompLauncherCGameInfo *g
                                     : "Aspect ratio";
      gi->aspect_setting_help = game->aspect_setting_help;
    }
@@ -984,7 +1470,7 @@ index 254dda5..2d24ceb 100644
    /* Rewind rows. The runtime has always had the ring; without this the
     * player has no way to size it or switch it off. */
    gi->has_rewind_depth = game->rewind_settings ? 1 : 0;
-@@ -2895,6 +3101,8 @@ static void LauncherCommit(const RecompLauncherCSettings *ls, const char *config
+@@ -2895,6 +3167,8 @@ static void LauncherCommit(const RecompLauncherCSettings *ls, const char *config
                                             ? kSnesVSync_Adaptive
                                             : kSnesVSync_On;
    RendererApply(ls->renderer);   /* sets renderer + output_method */
@@ -993,7 +1479,7 @@ index 254dda5..2d24ceb 100644
  #if defined(SNES_HAS_LOBBY_CLIENT)
    /* The Netplay page persisted the name itself the moment it was
     * typed (snes_netplay_identity_store). g_config still holds what
-@@ -2999,12 +3207,71 @@ static const char *RestartReason(const Config *before, const char *rom,
+@@ -2999,12 +3273,71 @@ static const char *RestartReason(const Config *before, const char *rom,
    }
    return NULL;
  }
@@ -1065,7 +1551,7 @@ index 254dda5..2d24ceb 100644
  static void RunInGameLauncher(bool *running, const char **exit_reason) {
  #if !defined(RECOMP_LAUNCHER)
    (void)running; (void)exit_reason;
-@@ -3916,7 +4183,44 @@ error_reading:;
+@@ -3916,7 +4249,44 @@ error_reading:;
      host_report_crash_test_tick();
  
      double event_profile_start = ProfileStart();
@@ -1110,7 +1596,7 @@ index 254dda5..2d24ceb 100644
        if (HandleDeviceEvent(&event))
          continue;
        switch (event.type) {
-@@ -3974,6 +4278,19 @@ error_reading:;
+@@ -3974,6 +4344,19 @@ error_reading:;
      }
  
      ProfileEnd(kProfileEvents, event_profile_start);
@@ -1130,7 +1616,27 @@ index 254dda5..2d24ceb 100644
      if (g_paused != audiopaused) {
        audiopaused = g_paused;
        SetAudioPaused(audiopaused);
-@@ -4264,6 +4581,10 @@ error_reading:;
+@@ -3998,8 +4381,10 @@ error_reading:;
+         GameReset();
+       }
+       int ss = debug_server_consume_savestate();
+-      if (ss >= 0 && !g_netplay_session)
++      if (ss >= 0 && !g_netplay_session) {
++        RasterSettle();
+         RtlSaveLoad(kSaveLoad_Save, ss);
++      }
+     }
+     double before_debug_wait = MonotonicSeconds();
+     if (!g_netplay_session) debug_server_wait_if_paused();
+@@ -4184,6 +4569,7 @@ error_reading:;
+     uint32 human = OverlayFilterGuestInput(
+         snes_savestate_menu_filter_guest_input(OverlayNavInputs()));
+     uint32 inputs = human | (g_gamepad[1].axis_buttons << 12);
++    if (game->filter_guest_input) inputs = game->filter_guest_input(inputs);
+ 
+     /* Overlay self-test (SNESRECOMP_OVERLAY_SELFTEST=<frame>, off by default).
+      * The overlays can only be driven by a human, so nothing automated ever
+@@ -4264,6 +4650,10 @@ error_reading:;
        if (!running) break;
        continue;   /* guest was frozen: no frame to run or present */
      }
@@ -1141,11 +1647,20 @@ index 254dda5..2d24ceb 100644
      g_open_launcher_hotkey = 0;
      if ((g_rewind_hotkey || PadGesturePressed(&g_rewind_gesture)) && !snes_rewind_is_open() &&
          !snes_savestate_menu_is_open()) {
+@@ -4567,7 +4957,7 @@ static void HandleCommand(uint32 j, bool pressed) {
+     RtlSaveLoad(kSaveLoad_Load, j - kKeys_Load);
+     GameReset();
+   } else if (j <= kKeys_Save_Last) {
+-    RtlSaveLoad(kSaveLoad_Save, j - kKeys_Save);
++    RasterSettle(); RtlSaveLoad(kSaveLoad_Save, j - kKeys_Save);
+   } else {
+     switch (j) {
+     case kKeys_Fullscreen:
 diff --git a/runner/src/desktop/host_main.h b/runner/src/desktop/host_main.h
-index 03b6f06..11419fe 100644
+index 03b6f06..d62aec3 100644
 --- a/runner/src/desktop/host_main.h
 +++ b/runner/src/desktop/host_main.h
-@@ -35,6 +35,7 @@
+@@ -35,12 +35,13 @@
   * host_contract.c in a scaffolded project).
   */
  
@@ -1153,6 +1668,13 @@ index 03b6f06..11419fe 100644
  #include <stddef.h>
  #include <stdint.h>
  #include "display_aspect.h"
+ 
+ /* Compositor surfaces may be wider than the guest PPU's own line buffer. */
+-enum { kSnesDesktopMaxFrameWidth = 1024 };
++enum { kSnesDesktopMaxFrameWidth = 1088 };  /* >= kPpuBufWidth (1056, 48:9) */
+ 
+ #ifdef __cplusplus
+ extern "C" {
 @@ -60,6 +61,17 @@ typedef struct SnesDesktopHostFrameStats {
    int audio_output_rate;     /* device rate, 0 when audio is disabled */
  } SnesDesktopHostFrameStats;
@@ -1171,7 +1693,7 @@ index 03b6f06..11419fe 100644
  typedef struct SnesDesktopHostGame {
    /* ── Identity ─────────────────────────────────────────────────────────── */
    const char *display_name;      /* "Super Metroid" (report header, launcher) */
-@@ -197,6 +209,36 @@ typedef struct SnesDesktopHostGame {
+@@ -197,6 +209,40 @@ typedef struct SnesDesktopHostGame {
    /* After the gameplay loop ends, before SDL resources are destroyed or a
     * relaunch begins. Stop title-owned workers here. No further frames run. */
    void (*on_shutdown)(void);
@@ -1205,10 +1727,14 @@ index 03b6f06..11419fe 100644
 +   * index flowing through g_config.display_aspect as before. */
 +  int (*aspect_get)(void);
 +  void (*aspect_set)(int index);
++  /* The local players' packed input word (player 1 in bits 0..11, player 2
++   * in 12..23, runner bit order) before scripts and the debug server add
++   * theirs; return the word the guest sees (a title's button swap). */
++  uint32_t (*filter_guest_input)(uint32_t inputs);
  } SnesDesktopHostGame;
  
  /* The whole program. Returns the process exit code. */
-@@ -212,6 +254,45 @@ void snesrecomp_desktop_set_widescreen(int enabled);
+@@ -212,6 +258,45 @@ void snesrecomp_desktop_set_widescreen(int enabled);
   * that just changed its presentation settings). */
  void snesrecomp_desktop_request_clock_reset(void);
  
@@ -1255,10 +1781,53 @@ index 03b6f06..11419fe 100644
  }
  #endif
 diff --git a/runner/src/desktop/mmx_config.c b/runner/src/desktop/mmx_config.c
-index b4af7fd..6cd35ee 100644
+index b4af7fd..6b912a4 100644
 --- a/runner/src/desktop/mmx_config.c
 +++ b/runner/src/desktop/mmx_config.c
-@@ -502,6 +502,8 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
+@@ -366,6 +366,34 @@ static void ParseGamepadArray(int gamepad, char *value, int cmd, int size) {
+   }
+ }
+ 
++/* A title's default for the analog triggers: L2 / R2 drive these SNES
++ * buttons (index into Controls: 0 Up .. 4 Select .. 8 X .. 11 R) unless the
++ * config binds the trigger to something itself. Both players. */
++static int s_trigger_snes[2] = {-1, -1};
++static uint16 s_trigger_ent[2][2];   /* our entry (index + 1), 0 = none */
++static void ApplyTriggerDefaults(void) {
++  for (int pad = 0; pad < 2; pad++)
++    for (int t = 0; t < 2; t++) {
++      const int idx = s_trigger_snes[t];
++      const int btn = (t ? kGamepadBtn_R2 : kGamepadBtn_L2) + pad * kGamepadBtn_Count;
++      const uint16 cmd = (idx < 0 || idx > 11) ? 0 :
++          (uint16)((pad ? kKeys_ControlsP2 : kKeys_Controls) + idx);
++      uint16 *ours = &s_trigger_ent[pad][t];
++      if (*ours && joymap_first[btn] == *ours) {   /* ours: retarget it */
++        joymap_ents[*ours - 1].cmd = cmd;
++        continue;
++      }
++      if (!cmd || joymap_first[btn]) continue;     /* the config's own */
++      GamepadMap_Add(btn, 0, cmd);
++      *ours = joymap_first[btn];
++    }
++}
++void ConfigSetTriggerDefaults(int l2_snes_button, int r2_snes_button) {
++  s_trigger_snes[0] = l2_snes_button;
++  s_trigger_snes[1] = r2_snes_button;
++  ApplyTriggerDefaults();
++}
++
+ static void RegisterDefaultKeys(void) {
+   for (int i = 1; i < countof(kKeyNameId); i++) {
+     if (!has_keynameid[i]) {
+@@ -382,6 +410,7 @@ static void RegisterDefaultKeys(void) {
+     for (int i = 0; i < countof(kDefaultGamepadCmds); i++)
+       GamepadMap_Add(kDefaultGamepadCmds[i] + kGamepadBtn_Count, 0, kKeys_ControlsP2 + i);
+   }
++  ApplyTriggerDefaults();
+ }
+ 
+ static int GetIniSection(const char *s) {
+@@ -502,6 +531,8 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
        return ParsePlayerSource(0, value);
      } else if (StringEqualsNoCase(key, "SourceP2")) {
        return ParsePlayerSource(1, value);
@@ -1267,7 +1836,23 @@ index b4af7fd..6cd35ee 100644
      }
      /* GuidPn / DeadzonePn are the launcher's business; accepted silently so
       * the runner does not report the launcher's own keys as unknown. */
-@@ -921,6 +923,7 @@ void WriteConfigFile(const char *filename) {
+@@ -801,6 +832,7 @@ void ConfigReloadGamepadMap(const char *filename) {
+   joymap_ents = NULL;
+   joymap_size = 0;
+   has_assigned_joypad_controls = 0;
++  memset(s_trigger_ent, 0, sizeof(s_trigger_ent));
+ 
+   ReloadSection(filename, "[GamepadMap]", 5, true);
+ 
+@@ -813,6 +845,7 @@ void ConfigReloadGamepadMap(const char *filename) {
+     for (int i = 0; i < countof(kDefaultGamepadCmds); i++)
+       GamepadMap_Add(kDefaultGamepadCmds[i] + kGamepadBtn_Count, 0, kKeys_ControlsP2 + i);
+   }
++  ApplyTriggerDefaults();
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -921,6 +954,7 @@ void WriteConfigFile(const char *filename) {
      { "Sound",      "Volume" },
      { "Controller", "SourceP1" },
      { "Controller", "SourceP2" },
@@ -1275,7 +1860,7 @@ index b4af7fd..6cd35ee 100644
      { "Rewind",     "Enabled" },
      { "Rewind",     "Depth" },
      { "Rewind",     "Interval" },
-@@ -960,6 +963,7 @@ void WriteConfigFile(const char *filename) {
+@@ -960,6 +994,7 @@ void WriteConfigFile(const char *filename) {
    CfgSet(kvs, N, "Sound", "Volume", "%d", g_config.volume);
    CfgSet(kvs, N, "Controller", "SourceP1", "%d", g_config.player_src[0]);
    CfgSet(kvs, N, "Controller", "SourceP2", "%d", g_config.player_src[1]);
@@ -1600,3 +2185,1360 @@ index e7ed472..2025814 100644
  #ifdef __cplusplus
  }
  #endif
+diff --git a/runner/src/framedump.c b/runner/src/framedump.c
+index d3809d7..055da00 100644
+--- a/runner/src/framedump.c
++++ b/runner/src/framedump.c
+@@ -18,6 +18,7 @@ static char g_framedump_dir[512];
+ static uint32_t g_framedump_start;
+ static uint32_t g_framedump_end = UINT32_MAX;
+ static int g_framedump_pixels;
++static uint32_t g_framedump_every = 1; /* SNESRECOMP_FRAMEDUMP_EVERY: keep every Nth frame */
+ 
+ static void put_u32(uint8_t *p, uint32_t value) {
+   for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(value >> (8 * i));
+@@ -27,7 +28,8 @@ void FrameDump_Present(uint32_t frame, const uint8_t *bgra, uint32_t pitch,
+                        uint32_t width, uint32_t height) {
+   if (!g_framedump_pixels || !bgra || !width || !height || width > 16384 ||
+       height > 16384 || pitch < width * 4 ||
+-      frame < g_framedump_start || frame > g_framedump_end) return;
++      frame < g_framedump_start || frame > g_framedump_end ||
++      (frame - g_framedump_start) % g_framedump_every != 0) return;
+   char path[768];
+   snprintf(path, sizeof(path), "%s/frame_%06u.bmp", g_framedump_dir, frame);
+   FILE *f = fopen(path, "wb");
+@@ -50,16 +52,33 @@ void FrameDump_Present(uint32_t frame, const uint8_t *bgra, uint32_t pitch,
+ 
+ void FrameDump_Ppu(uint32_t frame, const Ppu *ppu) {
+   if (!g_framedump_pixels || !ppu || frame < g_framedump_start ||
+-      frame > g_framedump_end) return;
++      frame > g_framedump_end ||
++      (frame - g_framedump_start) % g_framedump_every != 0) return;
+   char path[768];
+   FILE *f;
+   /* Device resources at the same completed presentation boundary as the BMP.
+    * Opt-in and finite; never pauses the guest or restores a captured state. */
++  /* SNESRECOMP_FRAMEDUMP_PPURAW=1: the whole Ppu struct and the raster
++   * journal, for diffing host-side render state between two runs. */
++  const char *raw = getenv("SNESRECOMP_FRAMEDUMP_PPURAW");
++  if (raw && strcmp(raw, "1") == 0) {
++    snprintf(path, sizeof(path), "%s/frame_%06u_ppuraw.bin", g_framedump_dir, frame);
++    f = fopen(path, "wb");
++    if (f) { fwrite(ppu, 1, sizeof(*ppu), f); fclose(f); }
++    static char jbuf[1 << 20];
++    int n = ppu_rasterDebugDump(jbuf, (int)sizeof(jbuf));
++    snprintf(path, sizeof(path), "%s/frame_%06u_journal.json", g_framedump_dir, frame);
++    f = fopen(path, "w");
++    if (f) { fwrite(jbuf, 1, (size_t)n, f); fclose(f); }
++  }
+   const char *video = getenv("SNESRECOMP_FRAMEDUMP_VIDEO");
+   if (video && strcmp(video, "1") == 0) {
+     snprintf(path, sizeof(path), "%s/frame_%06u_vram.bin", g_framedump_dir, frame);
+     f = fopen(path, "wb");
+     if (f) { fwrite(ppu->vram, 1, sizeof(ppu->vram), f); fclose(f); }
++    snprintf(path, sizeof(path), "%s/frame_%06u_oam.bin", g_framedump_dir, frame);
++    f = fopen(path, "wb");
++    if (f) { fwrite(ppu->oam, 1, sizeof(ppu->oam), f); fwrite(ppu->highOam, 1, sizeof(ppu->highOam), f); fclose(f); }
+     snprintf(path, sizeof(path), "%s/frame_%06u_cgram.bin", g_framedump_dir, frame);
+     f = fopen(path, "wb");
+     if (f) { fwrite(ppu->cgram, 1, sizeof(ppu->cgram), f); fclose(f); }
+@@ -133,7 +152,8 @@ static void write_bin(const char *path, const uint8_t *wram) {
+ 
+ static void framedump_callback(uint32_t frame, const uint8_t *wram) {
+   if (!wram) return;
+-  if (frame < g_framedump_start || frame > g_framedump_end) return;
++  if (frame < g_framedump_start || frame > g_framedump_end ||
++      (frame - g_framedump_start) % g_framedump_every != 0) return;
+   char path[768];
+   snprintf(path, sizeof(path), "%s/frame_%06u.json", g_framedump_dir, frame);
+   write_json(path, frame, wram);
+@@ -149,6 +169,9 @@ void FrameDump_Init(const char *dir) {
+   const char *end = getenv("SNESRECOMP_FRAMEDUMP_END");
+   g_framedump_start = start && *start ? (uint32_t)strtoul(start, NULL, 0) : 0;
+   g_framedump_end = end && *end ? (uint32_t)strtoul(end, NULL, 0) : UINT32_MAX;
++  const char *every = getenv("SNESRECOMP_FRAMEDUMP_EVERY");
++  if (every && *every && strtoul(every, NULL, 0) > 0)
++    g_framedump_every = (uint32_t)strtoul(every, NULL, 0);
+   MKDIR(dir);
+   g_framedump_callback = framedump_callback;
+   fprintf(stderr, "framedump: writing to '%s' frames %u..%u\n", dir,
+diff --git a/runner/src/guest_coro.c b/runner/src/guest_coro.c
+new file mode 100644
+index 0000000..a5f5c0b
+--- /dev/null
++++ b/runner/src/guest_coro.c
+@@ -0,0 +1,175 @@
++/* Guest CPU coroutine (see guest_coro.h). */
++#include "guest_coro.h"
++
++#include <setjmp.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "snes/snes.h"
++#include "snes/interp_bridge.h"
++
++#if defined(_MSC_VER)
++#include <windows.h>
++typedef HANDLE gc_sem;
++static void gc_sem_init(gc_sem *s) { *s = CreateSemaphoreA(NULL, 0, 1, NULL); }
++static void gc_sem_post(gc_sem *s) { ReleaseSemaphore(*s, 1, NULL); }
++static void gc_sem_wait(gc_sem *s) { WaitForSingleObject(*s, INFINITE); }
++#else
++#include <pthread.h>
++#include <semaphore.h>
++#include <errno.h>
++typedef sem_t gc_sem;
++static void gc_sem_init(gc_sem *s) { sem_init(s, 0, 0); }
++static void gc_sem_post(gc_sem *s) { sem_post(s); }
++static void gc_sem_wait(gc_sem *s) {
++  while (sem_wait(s) != 0 && errno == EINTR) {}
++}
++#endif
++
++extern Snes *g_snes;
++extern CpuState g_cpu;
++
++uint32_t g_aot_block_pc24;
++
++enum { GC_IDLE, GC_RUNNING, GC_SUSPENDED };
++enum { GC_CMD_START, GC_CMD_CONTINUE, GC_CMD_INTERRUPT, GC_CMD_ABORT };
++
++static int s_enabled = -1;
++static int s_thread_started;
++static volatile int s_state = GC_IDLE;
++static int s_cmd;
++static uint32_t s_start_pc;
++static uint32_t s_irq_vector;
++static int s_irq_is_nmi;
++static gc_sem s_go_guest, s_go_host;
++static jmp_buf s_guest_base;
++static _Thread_local int s_on_guest_thread;
++
++int guest_coro_enabled(void) {
++  if (s_enabled < 0) {
++    const char *e = getenv("SNESRECOMP_GUEST_CORO");
++#ifdef SNESRECOMP_GUEST_CORO_DEFAULT
++    s_enabled = SNESRECOMP_GUEST_CORO_DEFAULT ? 1 : 0;
++#else
++    s_enabled = 0;
++#endif
++    if (e && e[0]) s_enabled = e[0] != '0';
++    if (s_enabled)
++      fprintf(stderr, "[guest-coro] enabled: compiled code suspends at the "
++                      "frame deadline instead of unwinding\n");
++  }
++  return s_enabled;
++}
++
++int guest_coro_on_guest_thread(void) { return s_on_guest_thread; }
++
++int guest_coro_suspended(void) { return s_state == GC_SUSPENDED; }
++
++/* Hand the CPU to the other side and wait for it to come back. */
++static void gc_to_host(void) {
++  gc_sem_post(&s_go_host);
++  gc_sem_wait(&s_go_guest);
++}
++static void gc_to_guest(void) {
++  gc_sem_post(&s_go_guest);
++  gc_sem_wait(&s_go_host);
++}
++
++#if defined(_MSC_VER)
++static DWORD WINAPI gc_guest_main(LPVOID arg)
++#else
++static void *gc_guest_main(void *arg)
++#endif
++{
++  (void)arg;
++  s_on_guest_thread = 1;
++  gc_sem_wait(&s_go_guest);
++  for (;;) {
++    if (s_cmd == GC_CMD_START) {
++      s_state = GC_RUNNING;
++      if (setjmp(s_guest_base) == 0) {
++        (void)interp_bridge_run_until_quiescent(&g_cpu, s_start_pc);
++      } else {
++        /* Aborted while suspended: the host frames between here and the
++         * suspension point are gone, so is the bridge nesting they held. */
++        interp_bridge_coro_abort_reset();
++      }
++    }
++    s_state = GC_IDLE;
++    gc_to_host();
++  }
++#if defined(_MSC_VER)
++  return 0;
++#else
++  return NULL;
++#endif
++}
++
++static void gc_start_thread(void) {
++  if (s_thread_started) return;
++  gc_sem_init(&s_go_guest);
++  gc_sem_init(&s_go_host);
++#if defined(_MSC_VER)
++  HANDLE t = CreateThread(NULL, 16u << 20, gc_guest_main, NULL,
++                          STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
++  if (!t) { fprintf(stderr, "[guest-coro] CreateThread failed\n"); abort(); }
++  CloseHandle(t);
++#else
++  pthread_attr_t attr;
++  pthread_t t;
++  pthread_attr_init(&attr);
++  pthread_attr_setstacksize(&attr, 16u << 20);
++  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++  if (pthread_create(&t, &attr, gc_guest_main, NULL) != 0) {
++    fprintf(stderr, "[guest-coro] pthread_create failed\n");
++    abort();
++  }
++  pthread_attr_destroy(&attr);
++#endif
++  s_thread_started = 1;
++}
++
++void guest_coro_run(uint32_t pc24) {
++  gc_start_thread();
++  if (s_state == GC_SUSPENDED) {
++    s_cmd = GC_CMD_CONTINUE;
++  } else {
++    s_cmd = GC_CMD_START;
++    s_start_pc = pc24;
++  }
++  gc_to_guest();
++}
++
++void guest_coro_interrupt(uint32_t vector, int is_nmi) {
++  if (s_state != GC_SUSPENDED) return;
++  s_cmd = GC_CMD_INTERRUPT;
++  s_irq_vector = vector;
++  s_irq_is_nmi = is_nmi;
++  gc_to_guest();
++}
++
++void guest_coro_abort(void) {
++  if (s_state != GC_SUSPENDED) return;
++  s_cmd = GC_CMD_ABORT;
++  gc_to_guest();
++}
++
++void guest_coro_deadline_suspend(CpuState *cpu) {
++  const uint32_t pc24 =
++      ((uint32_t)cpu->PB << 16) | (g_aot_block_pc24 & 0xFFFFu);
++  /* The driver reads the resume point after every run (save states). */
++  interp_bridge_set_lle_resume_pc(pc24);
++  s_state = GC_SUSPENDED;
++  gc_to_host();
++  s_state = GC_RUNNING;
++  if (s_cmd == GC_CMD_ABORT)
++    longjmp(s_guest_base, 1);
++  if (s_cmd == GC_CMD_INTERRUPT) {
++    /* As the CPU takes it: the frame returns to the suspended block. */
++    cpu_push_interrupt_frame_at(cpu, pc24);
++    if (s_irq_is_nmi && g_snes) g_snes->inNmi = true;
++    (void)interp_bridge_run_interrupt(cpu, s_irq_vector);
++    if (s_irq_is_nmi && g_snes) g_snes->inNmi = false;
++  }
++}
+diff --git a/runner/src/guest_coro.h b/runner/src/guest_coro.h
+new file mode 100644
+index 0000000..c3c83ef
+--- /dev/null
++++ b/runner/src/guest_coro.h
+@@ -0,0 +1,56 @@
++/* Guest CPU coroutine for the beam frame driver.
++ *
++ * Without it, compiled (AOT) code that reaches the frame deadline, or a
++ * compiled wait primitive (a poll that needs the next interrupt), unwinds its
++ * whole host call chain back to the frame driver, and the interpreter then
++ * runs the rest of every routine on that chain. On a slow host that
++ * interpreted remainder is the cost of a scene load (Beavis and Butt-Head:
++ * the tile decompressor and the SPC upload, every frame wait).
++ *
++ * With it, the guest runs on its own host thread used as a coroutine (only
++ * one of host and guest runs at any time; each hand-off is a semaphore
++ * pair). At the deadline the compiled code SUSPENDS where it is. The frame
++ * driver finishes the field, then resumes the guest with "take NMI/IRQ": the
++ * guest pushes the interrupt frame at the suspended block, runs the handler
++ * nested (as the hardware does), and continues in compiled code. Bridge
++ * bookkeeping stays strictly nested on one stack.
++ *
++ * Enabled by SNESRECOMP_GUEST_CORO=1 (or the SNESRECOMP_GUEST_CORO_DEFAULT
++ * compile definition; SNESRECOMP_GUEST_CORO=0 turns that off). */
++#ifndef SNESRECOMP_GUEST_CORO_H
++#define SNESRECOMP_GUEST_CORO_H
++
++#include <stdint.h>
++#include "cpu_state.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Last compiled block / function entry PC (set by the release-build
++ * cpu_trace_block / cpu_trace_func_entry): where a suspended body resumes. */
++extern uint32_t g_aot_block_pc24;
++
++int guest_coro_enabled(void);
++int guest_coro_on_guest_thread(void);
++/* A run is in progress and parked at a deadline. */
++int guest_coro_suspended(void);
++
++/* Host side. Run the guest from pc24 (when idle) or continue the suspended
++ * run; returns when the guest suspends again or its run returns. */
++void guest_coro_run(uint32_t pc24);
++/* Continue the suspended run, first taking an interrupt through `vector`
++ * (NMI when is_nmi). */
++void guest_coro_interrupt(uint32_t vector, int is_nmi);
++/* Drop a suspended run (save-state load, reset). */
++void guest_coro_abort(void);
++
++/* Guest side: called by the deadline check on the guest thread. Returns
++ * once the host resumes the run (after any interrupt it asked for). */
++void guest_coro_deadline_suspend(CpuState *cpu);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/runner/src/snes/apu.c b/runner/src/snes/apu.c
+index d3b1479..6776d71 100644
+--- a/runner/src/snes/apu.c
++++ b/runner/src/snes/apu.c
+@@ -140,6 +140,49 @@ bool apu_runUntilPortQueueEmpty(Apu* apu, uint32_t max_cycles) {
+   return true;
+ }
+ 
++/* k consecutive apu_cycle() calls inside one opcode's remaining cycles
++ * (requires k <= cpuCyclesLeft, so none of them starts an opcode).
++ *
++ * The SPC core executes an opcode whole on its first cycle; the cycles after
++ * it only drain due port writes, tick the DSP every 32 cycles and step the
++ * timers. Port values are read by opcodes alone, so writes falling due inside
++ * the span are applied by the drain before the next opcode exactly as if
++ * drained cycle by cycle; the DSP ticks and timer events run in the same
++ * order. Equivalent to the per-cycle loop, at a fraction of its calls: the
++ * catch-up runs ~17,000 SPC cycles a frame, most of them in-flight. */
++static void apu_advanceInFlight(Apu* apu, uint32_t k) {
++  extern uint64_t g_apu_timer0_total_ticks;
++  apu_drainPortQueue(apu);
++  for (uint32_t j = 0; j < k; j++)
++    if (((apu->cycles + j) & 0x1f) == 0)
++      dsp_cycle(apu->dsp);
++  for (int i = 0; i < 3; i++) {
++    Timer *t = &apu->timer[i];
++    const uint32_t period = i == 2 ? 16 : 128;
++    uint32_t c = t->cycles;
++    if (c >= k) {               /* no reload inside the span */
++      t->cycles = (uint8_t)(c - k);
++      continue;
++    }
++    const uint32_t events = 1 + (k - 1 - c) / period;
++    for (uint32_t e = 0; e < events; e++) {
++      if (t->enabled) {
++        t->divider++;
++        if (t->divider == t->target) {
++          t->divider = 0;
++          t->counter++;
++          t->counter &= 0xf;
++          if (i == 0) g_apu_timer0_total_ticks++;
++        }
++      }
++    }
++    t->cycles = (uint8_t)(period - 1 - ((k - 1 - c) % period));
++  }
++  apu->cpuCyclesLeft = (uint8_t)(apu->cpuCyclesLeft - k);
++  apu->cycles += k;
++  apu->portClock += k;
++}
++
+ bool apu_runToGuestCycle(Apu* apu, uint64_t guest_cycle,
+                          uint32_t max_cycles) {
+   if (!apu->portTimeValid || guest_cycle < apu->portGuestAnchor)
+@@ -159,8 +202,29 @@ bool apu_runToGuestCycle(Apu* apu, uint64_t guest_cycle,
+     }
+     if (apu->portClock >= target && !due_event)
+       return true;
+-    if (max_cycles-- == 0)
++    if (max_cycles == 0)
+       return false;
++    /* Inside an opcode and short of the target: step the in-flight cycles
++     * in one go (see apu_advanceInFlight). */
++    if (apu->cpuCyclesLeft >= 2 && apu->portClock < target) {
++      uint64_t k = apu->cpuCyclesLeft;
++      if (k > target - apu->portClock) k = target - apu->portClock;
++      if (k > max_cycles) k = max_cycles;
++      /* Stop where the next queued port write falls due, so it is drained
++       * at the start of that very cycle, as the per-cycle loop does. */
++      if (apu->portQHead != apu->portQTail) {
++        const ApuPortWrite *w =
++            &apu->portQueue[apu->portQHead & (APU_PORT_QUEUE_LEN - 1)];
++        if (w->target_cycle > apu->portClock && k > w->target_cycle - apu->portClock)
++          k = w->target_cycle - apu->portClock;
++      }
++      if (k >= 2) {
++        apu_advanceInFlight(apu, (uint32_t)k);
++        max_cycles -= (uint32_t)k;
++        continue;
++      }
++    }
++    max_cycles--;
+     apu_cycle(apu);
+   }
+ }
+diff --git a/runner/src/snes/cart.c b/runner/src/snes/cart.c
+index 2151b87..356da84 100644
+--- a/runner/src/snes/cart.c
++++ b/runner/src/snes/cart.c
+@@ -209,10 +209,10 @@ case CART_CX4: {
+               static unsigned long n;
+               if (n++ < 2000000)
+                 fprintf(stderr, "[romptr] pc=%06X bank=%02X adr=%04X off=%06X val=%02X\n",
+-                        (unsigned)g_interp816_cur_pc, bank, adr, off, cart->rom[off % cart->romSize]);
++                        (unsigned)g_interp816_cur_pc, bank, adr, off, cart->rom[(off < cart->romSize ? off : off % cart->romSize)]);
+             }
+ #endif
+-            return &cart->rom[off % cart->romSize];
++            return &cart->rom[(off < cart->romSize ? off : off % cart->romSize)];
+           }
+         }
+         return NULL;
+@@ -223,7 +223,7 @@ case CART_CX4: {
+       if (cart->sdd1) {
+         uint32_t off2 = sdd1_lorom_window_offset(cart->sdd1, bank, adr);
+         if (off2 != UINT32_MAX)
+-          return &cart->rom[off2 % cart->romSize];
++          return &cart->rom[(off2 < cart->romSize ? off2 : off2 % cart->romSize)];
+       }
+       /* Legacy LoROM mapping for the remaining banks (40-7F, or no chip) */
+       uint8_t canonical = bank & 0x7f;
+@@ -236,7 +236,7 @@ case CART_CX4: {
+     default:
+       return NULL;
+   }
+-  return &cart->rom[off % cart->romSize];
++  return &cart->rom[(off < cart->romSize ? off : off % cart->romSize)];
+ }
+ 
+ uint8_t cart_read(Cart* cart, uint8_t bank, uint16_t adr) {
+diff --git a/runner/src/snes/dsp.c b/runner/src/snes/dsp.c
+index 17304fd..819fa17 100644
+--- a/runner/src/snes/dsp.c
++++ b/runner/src/snes/dsp.c
+@@ -159,8 +159,24 @@ uint32_t dsp_output_ring_write(const Dsp *dsp) {
+   return dsp ? dsp->sampleWrite : 0u;
+ }
+ 
++uint32_t snes_saveload_get_version(void);
++
+ void dsp_saveload(Dsp *dsp, SaveLoadInfo *sli) {
+-  sli->func(sli, &dsp->ram, sizeof(Dsp) - offsetof(Dsp, ram));
++  /* Up to v10 the blob was sizeof(Dsp) - offsetof(Dsp, ram), which takes in
++   * the struct's tail padding: 4 bytes more on a 64-bit host than on a
++   * 32-bit one (two pointers ahead of `ram`, 8- vs 4-byte alignment). A
++   * state was then only loadable on a host of the same pointer width
++   * (Windows x64 <-> Android armeabi-v7a garbled everything after the DSP).
++   * v11 writes the members and pads to the 64-bit length on every host. */
++  const size_t content = offsetof(Dsp, sampleRead) + sizeof(dsp->sampleRead) -
++                         offsetof(Dsp, ram);
++  if (snes_saveload_get_version() <= 10) {
++    sli->func(sli, &dsp->ram, sizeof(Dsp) - offsetof(Dsp, ram));
++    return;
++  }
++  uint8_t pad[8] = {0};
++  sli->func(sli, &dsp->ram, content);
++  sli->func(sli, pad, ((content + 7) & ~(size_t)7) - content);
+ }
+ 
+ void dsp_cycle(Dsp* dsp) {
+diff --git a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
+index c1e48eb..f87fc52 100644
+--- a/runner/src/snes/interp_bridge.c
++++ b/runner/src/snes/interp_bridge.c
+@@ -20,6 +20,7 @@
+ #include "cosim.h"  /* cosim_insn — instruction-granular lockstep (no-op unless SNES_COSIM) */
+ #include "common_cpu_infra.h"  /* cpu_take_tailcall_return_context — swallow a stale
+                                 * tail-armed context on the LLE yield unwind */
++#include "guest_coro.h"        /* compiled code suspends at the deadline */
+ #include "ppu_dma_trace.h"      /* ppudma_note_interrupt — per-frame tally */
+ 
+ /* Guest-time-anchored APU (Rockman X JP gate #3 / audio pacing): the interp
+@@ -216,6 +217,11 @@ static int bridge_read_is_stable(uint32_t adr) {
+     const uint8_t bank = (uint8_t)(adr >> 16);
+     const uint16_t a = (uint16_t)adr;
+     if (bank == 0x7E || bank == 0x7F) return 1;
++    /* Plain LoROM: $8000-$FFFF is ROM in every other bank (what
++     * cart_getRomPtr below would answer, without its call). */
++    if (a >= 0x8000 && g_snes && g_snes->cart &&
++        g_snes->cart->type == CART_LOROM)
++        return 1;
+     const int system = bank < 0x40 || (bank >= 0x80 && bank < 0xC0);
+     if (system && a < 0x2000) return 1;
+     if (system && a < 0x8000) return 0;
+@@ -782,7 +788,29 @@ static void lle_unwind_arm(uint32_t pc24, int owner_depth, int is_deadline,
+     s_lle_unwind_is_deadline = is_deadline;
+ }
+ 
+-int interp_bridge_in_lle_scheduler(void) { return s_lle_sched_depth > 0; }
++/* With the guest coroutine a compiled wait primitive needs no scheduler to
++ * yield to: it polls in compiled code and suspends at the frame deadline. */
++int interp_bridge_in_lle_scheduler(void) {
++    return s_lle_sched_depth > 0 && !guest_coro_on_guest_thread();
++}
++
++/* A suspended coroutine run was dropped (save-state load, reset): the host
++ * frames that held this nesting are gone. Back to the driver's top level. */
++void interp_bridge_coro_abort_reset(void) {
++    extern int g_recomp_stack_top;
++    s_lle_sched_depth = 0;
++    s_interp_bridge_depth = 0;
++    s_interp_bounce_owner_depth = 0;
++    s_interp_bounce_recomp_base = -1;
++    s_interp_owner_exit_valid = 0;
++    s_interp_owner_is_scheduler = 0;
++    s_lle_unwind_active = 0;
++    s_lle_unwind_is_deadline = 0;
++    s_lle_next_unwind_is_deadline = 0;
++    s_sched_yield_pc = 0;
++    g_interp_apu_driving = 0;
++    g_recomp_stack_top = 0;
++}
+ /* A hardware wait can be reached inside an AOT body's nested fallback, not
+  * just in the outer scheduler. Preserve the guest continuation and hand it
+  * outward through the existing paired-call unwind until the host can run. */
+@@ -912,6 +940,36 @@ int interp_bridge_lle_master_deadline_reached(const CpuState *cpu) {
+         cpu && s_lle_sched_depth > 0 && s_interp_bounce_owner_depth > 0 &&
+         s_lle_master_deadline != 0 &&
+         cpu->master_cycles >= s_lle_master_deadline;
++    if (reached) {
++        /* SNESRECOMP_LAG_STATS=1: count fields whose guest work overran the
++         * field (lag frames, as on hardware); reported once a second. */
++        static int lag_on = -1;
++        static uint64_t last_deadline;
++        static unsigned lag_frames;
++        static uint32_t lag_t0;
++        if (lag_on < 0) lag_on = getenv("SNESRECOMP_LAG_STATS") ? 1 : 0;
++        if (lag_on && s_lle_master_deadline != last_deadline) {
++            extern int snes_frame_counter;
++            last_deadline = s_lle_master_deadline;
++            lag_frames++;
++            if ((uint32_t)snes_frame_counter - lag_t0 >= 60) {
++                fprintf(stderr, "[lag] f%d %u overrun fields in the last %u\n",
++                        snes_frame_counter, lag_frames,
++                        (unsigned)((uint32_t)snes_frame_counter - lag_t0));
++                lag_frames = 0;
++                lag_t0 = (uint32_t)snes_frame_counter;
++            }
++        }
++    }
++    if (reached && guest_coro_on_guest_thread()) {
++        /* Suspend here instead of unwinding; the host resumes this compiled
++         * body after the field (and its NMI) with a fresh deadline. */
++        do {
++            guest_coro_deadline_suspend((CpuState *)cpu);
++        } while (s_lle_master_deadline != 0 &&
++                 cpu->master_cycles >= s_lle_master_deadline);
++        return 0;
++    }
+     if (reached) {
+         s_lle_next_unwind_is_deadline = 1;
+         static int fired = -1;
+@@ -1550,9 +1608,23 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+         uint64_t continuous_read_epoch;
+         long step;
+         unsigned repeats;
++        uint32_t h;        /* hash of the compared fields (filter only) */
++        uint8_t counted;   /* h is counted in qcount[] */
+     } QuiescentState;
+     QuiescentState qring[64];
++    const int quiescent_low_ram_stable = auto_quiescent && g_snes &&
++        g_snes->cart && !g_snes->cart->superfx && !g_snes->cart->cx4 &&
++        !g_snes->cart->dsp1 && !g_snes->cart->sdd1 && !g_snes->cart->sa1 &&
++        g_snes->cart->type != CART_SDD1;
+     memset(qring, 0, sizeof qring);
++    /* How many ring entries carry each state hash (mod 1024). The ring scan
++     * below compares ~20 fields against all 64 entries on every interpreted
++     * instruction -- measured as half the interpreter's time on a 32-bit ARM
++     * TV box. Identical states have identical hashes, so a zero count proves
++     * no entry can match and the scan is skipped; a nonzero count runs the
++     * same scan as before, so the outcome is unchanged. */
++    uint8_t qcount[1024];
++    memset(qcount, 0, sizeof qcount);
+     /* Stable-poll detector state: the architectural state at the last few
+      * loop heads this frame branched back to (see the detector below). */
+     typedef struct PollHeadState {
+@@ -1933,8 +2005,31 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+             now.c=in.c; now.z=in.z; now.v=in.v; now.n=in.n; now.i=in.i;
+             now.d=in.d; now.mf=in.mf; now.xf=in.xf; now.e=in.e;
+             now.write_epoch=g_interp_bridge_write_epoch; now.step=steps;
+-            now.continuous_read_epoch=s_interp_continuous_read_epoch;
+-            for (unsigned qi=0; qi<64; qi++) {
++            /* Without a coprocessor, low WRAM cannot change while the CPU
++             * only reads, so a poll on it (Beavis and Butt-Head's NMI wait
++             * `CPX $61 / BEQ`) is a genuine interrupt wait: key the lap on
++             * volatile reads (MMIO, open bus) as the stable-poll detector
++             * does. Coprocessor carts keep the conservative epoch, which
++             * also counts low-RAM reads (S-DD1 decompression loops). */
++            now.continuous_read_epoch=quiescent_low_ram_stable
++                ? s_interp_volatile_read_epoch
++                : s_interp_continuous_read_epoch;
++            {
++                uint32_t h = now.pc * 0x9E3779B1u;
++                h ^= ((uint32_t)now.a << 16) ^ now.x ^ ((uint32_t)now.y << 7);
++                h *= 0x85EBCA6Bu;
++                h ^= ((uint32_t)now.sp << 13) ^ now.dp ^ ((uint32_t)now.db << 24) ^
++                     ((uint32_t)now.k << 3);
++                h ^= (uint32_t)(now.c | now.z << 1 | now.v << 2 | now.n << 3 |
++                                now.i << 4 | now.d << 5 | now.mf << 6 |
++                                now.xf << 7 | now.e << 8) << 20;
++                h *= 0xC2B2AE35u;
++                h ^= (uint32_t)now.write_epoch * 0x27D4EB2Fu;
++                h ^= (uint32_t)now.continuous_read_epoch * 0x165667B1u;
++                h ^= h >> 15;
++                now.h = h;
++            }
++            for (unsigned qi = qcount[now.h & 1023u] ? 0u : 64u; qi<64; qi++) {
+                 QuiescentState *old=&qring[qi];
+                 if (old->step && steps-old->step<=256 &&
+                     old->pc==now.pc && old->a==now.a && old->x==now.x &&
+@@ -1971,7 +2066,13 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+                     break;
+                 }
+             }
+-            qring[steps & 63]=now;
++            {
++                QuiescentState *slot = &qring[steps & 63];
++                if (slot->counted) qcount[slot->h & 1023u]--;
++                now.counted = 1;
++                qcount[now.h & 1023u]++;
++                *slot = now;
++            }
+         }
+         if (s_pre_opcode_hook_count > 0) {
+             const uint32_t key = pc_before & 0x7FFFFFu;
+diff --git a/runner/src/snes/interp_bridge.h b/runner/src/snes/interp_bridge.h
+index e01e3ba..f59f7ad 100644
+--- a/runner/src/snes/interp_bridge.h
++++ b/runner/src/snes/interp_bridge.h
+@@ -181,6 +181,8 @@ int interp_bridge_run_until_quiescent(CpuState *cpu, uint32_t entry_pc24);
+ uint32_t interp_bridge_lle_resume_pc(void);
+ /* Host override of the resume PC (recorded in the resume ring as external). */
+ void interp_bridge_set_lle_resume_pc(uint32_t pc);
++/* Reset bridge nesting after a dropped guest-coroutine run (guest_coro.c). */
++void interp_bridge_coro_abort_reset(void);
+ 
+ /*
+  * Rollback support: the bridge carries execution state across frames that no
+diff --git a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
+index 784a9ee..451b97b 100644
+--- a/runner/src/snes/ppu.c
++++ b/runner/src/snes/ppu.c
+@@ -708,8 +708,22 @@ static inline void ClearBackdrop(const Ppu *ppu, PpuPixelPrioBufs *buf) {
+ // Clamp the lookup so the rare mosaic+widescreen combination stays in-bounds;
+ // border mosaic alignment is approximate but never reads out of range. With
+ // extra==0 (authentic) every index is already in [0,256), so this is a no-op.
++// The first coordinate of i's mosaic block, from the live MOSAIC size. It used
++// to come from a table (mosaicModulo) rebuilt only when line 0 was drawn, and
++// the raster never draws line 0: the table stayed all zero, so every scanline
++// of a mosaic BG read the layer's first row (Beavis and Butt-Head's GET READY
++// fade: a solid screen of palette 0, magenta). Computing it cannot go stale.
++static inline int PpuMosaicMod(const Ppu *ppu, int i) {
++  const int m = PPU_mosaicSize(ppu);
++  return m > 1 ? i - i % m : i;
++}
++// Vertically the blocks start at the first visible line (line 1): from line 0
++// the top block sampled the row above the picture (a magenta band there).
++static inline int PpuMosaicModY(const Ppu *ppu, int y) {
++  return y >= 1 ? 1 + PpuMosaicMod(ppu, y - 1) : y;
++}
+ static inline uint8 PpuMosaicAt(Ppu *ppu, int i) {
+-  return ppu->mosaicModulo[(unsigned)i < (unsigned)kPpuXPixels ? i : (i < 0 ? 0 : kPpuXPixels - 1)];
++  return (uint8)PpuMosaicMod(ppu, (unsigned)i < (unsigned)kPpuXPixels ? i : (i < 0 ? 0 : kPpuXPixels - 1));
+ }
+ 
+ /* Frame of the last OAM ring snapshot; see the note in ppu_runLine. Debug
+@@ -777,7 +791,15 @@ int ppu_wlog_collect(uint32_t frame, PpuWlogEntry *out, int cap, int *lost) {
+ }
+ 
+ void ppu_runLine(Ppu* ppu, int line) {
+-  PPU_T0_DECL
++  ppu_lineBegin(ppu, line);
++  ppu_lineDraw(ppu, line);
++}
++
++/* The bookkeeping half of ppu_runLine: logging, debug hooks and the OAM
++ * motion history, all of which live on the machine's PPU. The parallel
++ * raster (ppu_mt.c) runs this on the real PPU in beam order and leaves the
++ * drawing half to clones. */
++void ppu_lineBegin(Ppu* ppu, int line) {
+   /* Writes from here to the next ppu_runLine land on line + 1; no register
+    * write happens inside a line's render. */
+   s_wlog_line = line + 1;
+@@ -814,6 +836,13 @@ void ppu_runLine(Ppu* ppu, int line) {
+     s_oam_snap_frame = snes_frame_counter;
+     debug_server_on_oam_render();
+   }
++}
++
++/* The drawing half: a function of the register prefix, CGRAM, VRAM/OAM and
++ * mosaicStartLine (plus the per-frame host policies), writing only this
++ * line's row of the render buffer and the PPU's own line scratch. */
++void ppu_lineDraw(Ppu* ppu, int line) {
++  PPU_T0_DECL
+   if(line == 0) {
+     if (PPU_mosaicSize(ppu) != ppu->lastMosaicModulo) {
+       int mod = PPU_mosaicSize(ppu);
+@@ -1281,7 +1310,7 @@ static void PpuDrawBackgroundBig(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y,
+   PpuWindows win;
+   IS_SCREEN_WINDOWED(ppu, sub, layer) ? PpuWindows_Calc(&win, ppu, layer, y)
+                                       : PpuWindows_Clear(&win, ppu, layer, y);
+-  const int sy = (int)(mosaic ? ppu->mosaicModulo[y] : y) + ppu->vScroll[layer];
++  const int sy = (int)(mosaic ? PpuMosaicModY(ppu, (int)y) : y) + ppu->vScroll[layer];
+   const int tileadr = PPU_bgTileAdr(ppu, layer);
+   const int words = (bpp == 4) ? 16 : 8;          /* vram words per 8x8 char */
+   const unsigned pal_shift = (bpp == 4) ? 6 : 8;
+@@ -1690,7 +1719,7 @@ static void PpuDrawBackground_4bpp_mosaic(Ppu *ppu,
+     return;  // layer is completely hidden
+   PpuWindows win;
+   IS_SCREEN_WINDOWED(ppu, sub, layer) ? PpuWindows_Calc(&win, ppu, layer, y) : PpuWindows_Clear(&win, ppu, layer, y);
+-  y = ppu->mosaicModulo[y] + ppu->vScroll[layer];
++  y = PpuMosaicModY(ppu, (int)y) + ppu->vScroll[layer];
+   int sc_offs = PPU_bgTilemapAdr(ppu, layer) + (((y >> 3) & 0x1f) << 5);
+   if ((y & 0x100) && PPU_bgTilemapHigher(ppu, layer))
+     sc_offs += PPU_bgTilemapWider(ppu, layer) ? 0x800 : 0x400;
+@@ -1986,7 +2015,7 @@ static void PpuDrawBackground_2bpp_mosaic(Ppu *ppu, PpuPixelPrioBufs *dstbuf, in
+     return;  // layer is completely hidden
+   PpuWindows win;
+   IS_SCREEN_WINDOWED(ppu, sub, layer) ? PpuWindows_Calc(&win, ppu, layer, y) : PpuWindows_Clear(&win, ppu, layer, y);
+-  y = ppu->mosaicModulo[y] + ppu->vScroll[layer];
++  y = PpuMosaicModY(ppu, (int)y) + ppu->vScroll[layer];
+   int sc_offs = PPU_bgTilemapAdr(ppu, layer) + (((y >> 3) & 0x1f) << 5);
+   if ((y & 0x100) && PPU_bgTilemapHigher(ppu, layer))
+     sc_offs += PPU_bgTilemapWider(ppu, layer) ? 0x800 : 0x400;
+@@ -2055,7 +2084,7 @@ static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y,
+   clippedV = (clippedV & 0x2000) ? (clippedV | ~1023) : (clippedV & 1023);
+   uint8 mosaic_enabled = PPU_mosaicEnabled(ppu, 0);
+   if (mosaic_enabled)
+-    y = ppu->mosaicModulo[y];
++    y = PpuMosaicModY(ppu, (int)y);
+   uint32 ry = PPU_m7yFlip(ppu) ? 255 - y : y;
+   uint32 m7startX = (ppu->m7matrix[0] * clippedH & ~63) + (ppu->m7matrix[1] * ry & ~63) +
+     (ppu->m7matrix[1] * clippedV & ~63) + (xCenter << 8);
+@@ -2694,7 +2723,14 @@ static int PpuAdjustWidescreenHudOamX(Ppu *ppu, uint8_t index, uint8_t y,
+ static int PpuDecodeOamX(Ppu *ppu, uint8_t index) {
+   int x = ppu->oam[index] & 0xff;
+   x |= ((ppu->highOam[index >> 3] >> (index & 7)) & 1) << 8;
+-  if (x >= 256 + ppu->extraRightCur) {
++  /* Strict: the host knows each sprite's side (a margin wider than ~120 px
++   * makes the 9-bit X ambiguous); the hint decides from 256 up. */
++  if (ppu->wsOamRightHintStrict) {
++    int slot = index >> 1;
++    if (ppu->wsOamFullXValid[slot >> 3] & (1u << (slot & 7)))
++      return ppu->wsOamFullX[slot];
++  }
++  if (x >= 256 + ppu->extraRightCur && !ppu->wsOamRightHintStrict) {
+     x -= 512;
+   } else if (x >= 256 && ppu->wsOamRightHintStrict) {
+     int slot = index >> 1;
+@@ -3249,6 +3285,27 @@ void ppu_rasterFieldBoundary(void) {
+   raster_snapshot(&s_field[s_raster_cur], ppu);
+ }
+ 
++/* A save state (file, memory, rewind, rollback) replaced the register file
++ * wholesale. Both journal fields still describe the timeline before it,
++ * and the raster rebuilds the live register file from the completed
++ * field's start snapshot: a register the game rarely writes (TM, OBSEL,
++ * the tilemap bases) kept its pre-load value, the next field boundary
++ * snapshotted that, and the two fields alternated a stale and a good copy
++ * for the rest of the scene -- every other frame blank or with scrambled
++ * sprites after loading a state in a fresh process. Start both fields
++ * from the loaded registers. */
++void ppu_rasterResync(Ppu *ppu) {
++  if (!s_raster_armed || !ppu)
++    return;
++  s_raster_rendering = 0;
++  s_raster_render = NULL;
++  s_raster_hdmaen_pending = 0;
++  s_raster_upload_cover = 0;
++  raster_snapshot(&s_field[0], ppu);
++  raster_snapshot(&s_field[1], ppu);
++  s_raster_have_completed = 1;
++}
++
+ void ppu_rasterReset(void) {
+   s_raster_armed = 0;
+   s_raster_have_completed = 0;
+diff --git a/runner/src/snes/ppu.h b/runner/src/snes/ppu.h
+index ba41400..b868baa 100644
+--- a/runner/src/snes/ppu.h
++++ b/runner/src/snes/ppu.h
+@@ -38,8 +38,9 @@ enum {
+   // capacity. This is a compile-time ceiling only; the actual extra columns
+   // rendered each frame are the runtime ppu->extraLeftCur/extraRightCur, which
+   // default to 0 (authentic 256-wide output). 272 per side allows up to an
+-  // 800-pixel internal width for opt-in 32:9 presentation.
+-  kPpuExtraLeftRight = 272,
++  // 800-pixel internal width for opt-in 32:9 presentation; 400 per side
++  // (1056 wide) covers 48:9.
++  kPpuExtraLeftRight = 400,
+   // Full internal width of the priority buffers (logical 256 + both borders).
+   kPpuBufWidth = kPpuXPixels + kPpuExtraLeftRight * 2,
+   // Split-screen games can assign distinct anchor layouts to each viewport.
+@@ -345,6 +346,11 @@ struct Ppu {
+   // Games publish per NMI via PpuWsSetOamRightHints. 1 bit per OAM slot.
+   uint8_t wsOamRightHintStrict;
+   uint8_t wsOamRightHint[16];
++  // Strict mode only: the host's full X for a slot (1 bit per slot in
++  // wsOamFullXValid). Past ~256 px a side the margins no longer fit in the
++  // 9-bit OAM X at all; the host knows where it emitted each sprite.
++  int16_t wsOamFullX[128];
++  uint8_t wsOamFullXValid[16];
+   /* Host-only temporal classifier for unhinted left-margin OBJ. It lets a
+    * game-authored sprite keep moving through the widened margin, then parks it
+    * again after its X stops changing for a few frames. */
+@@ -592,6 +598,8 @@ void ppu_reset(Ppu* ppu);
+ bool ppu_checkOverscan(Ppu* ppu);
+ void ppu_handleVblank(Ppu* ppu);
+ void ppu_runLine(Ppu* ppu, int line);
++void ppu_lineBegin(Ppu* ppu, int line);
++void ppu_lineDraw(Ppu* ppu, int line);
+ 
+ /* Bind an additional XRGB8888 frame with 1..4 samples per native pixel in
+  * each dimension. Width is 256 + twice the current centering budget; height
+@@ -641,6 +649,7 @@ void ppu_rasterReset(void);
+  * it is set. Default 0. */
+ extern int g_ppu_scanout_latch_bypass;
+ int  ppu_rasterDebugDump(char *out, int cap);
++void ppu_rasterResync(Ppu *ppu);
+ 
+ int  ppu_rasterDebugDump(char *out, int cap);
+ /* Always-on PPU register write journal (every build, Release included).
+diff --git a/runner/src/snes/ppu_mt.c b/runner/src/snes/ppu_mt.c
+new file mode 100644
+index 0000000..b6916e6
+--- /dev/null
++++ b/runner/src/snes/ppu_mt.c
+@@ -0,0 +1,304 @@
++/* Parallel PPU raster (see ppu_mt.h). */
++#include "ppu_mt.h"
++
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(_MSC_VER)
++#include <windows.h>
++typedef HANDLE mt_sem;
++static void mt_sem_init(mt_sem *s) { *s = CreateSemaphoreA(NULL, 0, 64, NULL); }
++static void mt_sem_post(mt_sem *s) { ReleaseSemaphore(*s, 1, NULL); }
++static void mt_sem_wait(mt_sem *s) { WaitForSingleObject(*s, INFINITE); }
++#else
++#include <errno.h>
++#include <pthread.h>
++#include <semaphore.h>
++typedef sem_t mt_sem;
++static void mt_sem_init(mt_sem *s) { sem_init(s, 0, 0); }
++static void mt_sem_post(mt_sem *s) { sem_post(s); }
++static void mt_sem_wait(mt_sem *s) {
++  while (sem_wait(s) != 0 && errno == EINTR) {}
++}
++#endif
++
++#define kPrefix offsetof(Ppu, vramPointer) /* inidisp..cgwsel */
++#define kLines 225                         /* index = beam line 1..224 */
++#define kMaxThreads 4
++
++typedef struct LineState {
++  uint8_t regs[kPrefix];
++  uint8_t mosaicStartLine;
++  uint16_t cgram[0x100];
++} LineState;
++
++static int s_threads = -1;
++
++#include <time.h>
++static double mt_now(void) {
++#if defined(_MSC_VER)
++  return (double)clock() / CLOCKS_PER_SEC;
++#else
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return ts.tv_sec + ts.tv_nsec * 1e-9;
++#endif
++}
++/* SNESRECOMP_PPU_MT_STATS=1 also times the phases (ms per field, averaged
++ * over 600 fields): replay (ppu_mt_begin .. ppu_mt_finish), copies, the
++ * caller's own lines, and the wait for the workers. */
++static double s_t_begin, s_acc_replay, s_acc_copy, s_acc_draw, s_acc_wait;
++static LineState s_line[kLines];
++static Ppu *s_snapshot;
++static uint32_t s_vram_count, s_oam_count;
++
++typedef struct Worker {
++  Ppu *ppu;
++  int first, last, stride;
++  mt_sem go;
++} Worker;
++static Worker s_worker[kMaxThreads - 1];
++static mt_sem s_done;
++static int s_workers_started;
++
++/* Pipelined raster (ppu_mt_set_pipeline): ppu_mt_finish hands every line to
++ * the workers and returns; the frame is drawn while the guest runs the next
++ * one, and the host collects it with ppu_mt_join before the next raster. */
++static int s_pipeline;
++static int s_inflight;          /* workers posted, not yet joined */
++static int s_inflight_used;
++
++static int mt_threads(void) {
++  if (s_threads < 0) {
++#ifdef SNESRECOMP_PPU_THREADS_DEFAULT
++    int n = SNESRECOMP_PPU_THREADS_DEFAULT;
++#else
++    int n = 1;
++#endif
++    const char *e = getenv("SNESRECOMP_PPU_THREADS");
++    if (e && *e) n = atoi(e);
++    if (n < 1) n = 1;
++    if (n > kMaxThreads) n = kMaxThreads;
++    s_threads = n;
++    if (n > 1)
++      fprintf(stderr, "[ppu-mt] %d raster threads\n", n);
++  }
++  return s_threads;
++}
++
++/* Lines first, first + stride, ... up to last. Interleaving (rather than
++ * one contiguous band per thread) balances the work: a level's sprites
++ * crowd the floor in the lower third, and with bands that thread drew most
++ * of them while the others waited. */
++/* A PPU copy for the raster: everything but the Mode 2 capture planes
++ * (wsMode2Capture / wsMode2Bg1Palette, 115 KB of the struct), which are
++ * draw outputs used only while wsMode2CaptureLayer is set -- and then
++ * ppu_mt_begin declines. More than halves the three copies per field. */
++static void ppu_mt_copy(Ppu *dst, const Ppu *src) {
++  const size_t a = offsetof(Ppu, wsMode2Capture);
++  const size_t b = offsetof(Ppu, wsLayerClamp);
++  memcpy(dst, src, a);
++  memcpy((uint8_t *)dst + b, (const uint8_t *)src + b, sizeof(Ppu) - b);
++}
++
++static void draw_lines(Ppu *ppu, int first, int last, int stride) {
++  for (int line = first; line <= last; line += stride) {
++    const LineState *l = &s_line[line];
++    memcpy(ppu, l->regs, kPrefix);
++    ppu->mosaicStartLine = l->mosaicStartLine;
++    memcpy(ppu->cgram, l->cgram, sizeof(ppu->cgram));
++    ppu_lineDraw(ppu, line);
++  }
++}
++
++#if defined(_MSC_VER)
++static DWORD WINAPI worker_main(LPVOID arg)
++#else
++static void *worker_main(void *arg)
++#endif
++{
++  Worker *w = (Worker *)arg;
++  for (;;) {
++    mt_sem_wait(&w->go);
++    draw_lines(w->ppu, w->first, w->last, w->stride);
++    mt_sem_post(&s_done);
++  }
++#if defined(_MSC_VER)
++  return 0;
++#else
++  return NULL;
++#endif
++}
++
++static bool start_workers(int n) {
++  if (s_workers_started) return true;
++  mt_sem_init(&s_done);
++  for (int i = 0; i < n; i++) {
++    Worker *w = &s_worker[i];
++    w->ppu = (Ppu *)malloc(sizeof(Ppu));
++    if (!w->ppu) return false;
++    mt_sem_init(&w->go);
++#if defined(_MSC_VER)
++    HANDLE t = CreateThread(NULL, 1u << 20, worker_main, w, 0, NULL);
++    if (!t) return false;
++    CloseHandle(t);
++#else
++    pthread_t t;
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    int rc = pthread_create(&t, &attr, worker_main, w);
++    pthread_attr_destroy(&attr);
++    if (rc != 0) return false;
++#endif
++  }
++  s_workers_started = 1;
++  return true;
++}
++
++void ppu_mt_set_pipeline(bool on) { s_pipeline = on ? 1 : 0; }
++bool ppu_mt_pending(void) { return s_inflight != 0; }
++
++void ppu_mt_join(Ppu *ppu) {
++  if (!s_inflight) return;
++  for (int i = 0; i < s_inflight_used; i++) mt_sem_wait(&s_done);
++  for (int i = 0; i < s_inflight_used; i++) {
++    /* Sticky STAT77 flags, as one PPU walking every line would leave them. */
++    ppu->rangeOver |= s_worker[i].ppu->rangeOver;
++    ppu->timeOver |= s_worker[i].ppu->timeOver;
++  }
++  s_inflight = 0;
++}
++
++bool ppu_mt_begin(Ppu *ppu) {
++  const int n = mt_threads();
++  if (n < 2 || !ppu || !ppu->renderBuffer) return false;
++  /* Host features that keep per-line state outside the captured set, or
++   * write buffers shared between lines: serial. */
++  /* Widescreen margins are fine: their per-line inputs are the same
++   * registers, the shadow store (read-only while the field is drawn; it is
++   * updated after the raster) and per-frame host policy. Only the OAM
++   * motion history is stateful, and it runs in ppu_lineBegin. */
++  int why = ppu->wsMode2CaptureLayer ? 5
++          : ppu->mode7Hd.pixels ? 2
++          : ppu->widescreenLineEnhancer ? 3 : 0;
++  for (int i = 0; i < kPpuOverlaySource_Count && !why; i++)
++    if (ppu->overlayRenderBuffer[i]) why = 4;
++  if (why) {
++    static int s_last_why;
++    if (why != s_last_why) {
++      static const char *const kWhy[] = {"", "widescreen margins",
++          "HD mode 7", "line enhancer", "overlay layers", "mode 2 capture"};
++      fprintf(stderr, "[ppu-mt] serial raster: %s active\n", kWhy[why]);
++      s_last_why = why;
++    }
++    return false;
++  }
++  if (!s_workers_started && !start_workers(n - 1)) {
++    fprintf(stderr, "[ppu-mt] worker start failed; serial raster\n");
++    s_threads = 1;
++    return false;
++  }
++  if (!s_snapshot) s_snapshot = (Ppu *)malloc(sizeof(Ppu));
++  if (!s_snapshot) return false;
++  s_t_begin = mt_now();
++  ppu_mt_copy(s_snapshot, ppu);
++  s_vram_count = ppu->vramWriteCount;
++  s_oam_count = ppu->oamWriteCount;
++  return true;
++}
++
++void ppu_mt_capture(const Ppu *ppu, int line) {
++  if (line < 1 || line >= kLines) return;
++  LineState *l = &s_line[line];
++  memcpy(l->regs, ppu, kPrefix);
++  l->mosaicStartLine = ppu->mosaicStartLine;
++  memcpy(l->cgram, ppu->cgram, sizeof(l->cgram));
++}
++
++void ppu_mt_restore(Ppu *ppu) {
++  if (s_snapshot) ppu_mt_copy(ppu, s_snapshot);
++}
++
++/* SNESRECOMP_PPU_MT_STATS=1: every 600 fields, how many drew in parallel
++ * and how many were declined (VRAM/OAM written mid-replay). */
++static void mt_stats(bool parallel) {
++  static int on = -1;
++  static unsigned par, dec;
++  if (on < 0) { const char *e = getenv("SNESRECOMP_PPU_MT_STATS"); on = e && *e == '1'; }
++  if (!on) return;
++  if (parallel) par++; else dec++;
++  if ((par + dec) % 600 == 0) {
++    fprintf(stderr, "[ppu-mt] fields: %u parallel, %u serial (declined); ms/field: "
++            "replay %.2f copy %.2f draw %.2f wait %.2f\n", par, dec,
++            s_acc_replay * 1000 / 600, s_acc_copy * 1000 / 600,
++            s_acc_draw * 1000 / 600, s_acc_wait * 1000 / 600);
++    s_acc_replay = s_acc_copy = s_acc_draw = s_acc_wait = 0;
++  }
++}
++
++bool ppu_mt_finish(Ppu *ppu, int first, int last) {
++  if (ppu->vramWriteCount != s_vram_count || ppu->oamWriteCount != s_oam_count) {
++    mt_stats(false);
++    return false;
++  }
++  const double t0 = mt_now();
++  mt_stats(true);
++  const int n = mt_threads();
++  /* The machine's register file at the end of the field: the drawing below
++   * rewrites it line by line, and the raster's end replays on top of it. */
++  LineState end;
++  memcpy(end.regs, ppu, kPrefix);
++  end.mosaicStartLine = ppu->mosaicStartLine;
++  memcpy(end.cgram, ppu->cgram, sizeof(end.cgram));
++
++  /* Thread k draws lines first + k, first + k + n, ...: the caller is
++   * thread 0. Each worker draws from its own copy of the PPU (VRAM, OAM,
++   * host policy and scratch), into its own rows of the shared buffer. */
++  /* Pipelined: the n - 1 workers draw every line (the caller returns to run
++   * the next guest frame). Otherwise the caller is thread 0. */
++  const int pipe = s_pipeline && n > 1;
++  const int threads = pipe ? n - 1 : n;
++  const int nt = threads < last - first + 1 ? threads : last - first + 1;
++  const int base = pipe ? 0 : 1;
++  int used = 0;
++  for (int i = 0; i < nt - base; i++) {
++    Worker *w = &s_worker[i];
++    const double tc = mt_now();
++    ppu_mt_copy(w->ppu, ppu);
++    s_acc_copy += mt_now() - tc;
++    w->first = first + i + base;
++    w->last = last;
++    w->stride = nt;
++    mt_sem_post(&w->go);
++    used++;
++  }
++  if (pipe) {
++    s_inflight = 1;
++    s_inflight_used = used;
++    s_acc_replay += t0 - s_t_begin;
++    memcpy(ppu, end.regs, kPrefix);
++    ppu->mosaicStartLine = end.mosaicStartLine;
++    memcpy(ppu->cgram, end.cgram, sizeof(ppu->cgram));
++    return true;
++  }
++  const double t1 = mt_now();
++  draw_lines(ppu, first, last, nt);
++  const double t2 = mt_now();
++  for (int i = 0; i < used; i++) mt_sem_wait(&s_done);
++  const double t3 = mt_now();
++  s_acc_replay += t0 - s_t_begin;
++  s_acc_draw += t2 - t1;
++  s_acc_wait += t3 - t2;
++  for (int i = 0; i < used; i++) {
++    /* Sticky STAT77 flags, as one PPU walking every line would leave them. */
++    ppu->rangeOver |= s_worker[i].ppu->rangeOver;
++    ppu->timeOver |= s_worker[i].ppu->timeOver;
++  }
++  memcpy(ppu, end.regs, kPrefix);
++  ppu->mosaicStartLine = end.mosaicStartLine;
++  memcpy(ppu->cgram, end.cgram, sizeof(ppu->cgram));
++  return true;
++}
+diff --git a/runner/src/snes/ppu_mt.h b/runner/src/snes/ppu_mt.h
+new file mode 100644
+index 0000000..78683ed
+--- /dev/null
++++ b/runner/src/snes/ppu_mt.h
+@@ -0,0 +1,56 @@
++/* Parallel PPU raster.
++ *
++ * The frame model renders a field after the guest has run it: the beam
++ * driver replays the field's register journal and HDMA line by line and
++ * draws each line (ppu_runLine). The replay is inherently serial, the
++ * drawing is not: a line's pixels depend only on the register prefix
++ * (inidisp..cgwsel), CGRAM, VRAM/OAM and mosaicStartLine at that line.
++ *
++ * So the driver runs the replay once without drawing, capturing that state
++ * per line (ppu_mt_capture after ppu_lineBegin), then ppu_mt_finish draws
++ * the lines on several threads: the calling thread on the machine's PPU,
++ * workers on private copies, each restoring the captured state before
++ * every line. Output is the same as the serial render.
++ *
++ * When the field writes VRAM or OAM mid-replay (the captured state would
++ * not describe the earlier lines), ppu_mt_finish declines; the driver then
++ * restores the snapshot taken by ppu_mt_begin and replays serially.
++ *
++ * SNESRECOMP_PPU_THREADS=N (1-4) sets the thread count, including the
++ * caller; 1 is the serial render. SNESRECOMP_PPU_THREADS_DEFAULT is the
++ * build's default (1 when undefined). */
++#ifndef SNESRECOMP_PPU_MT_H
++#define SNESRECOMP_PPU_MT_H
++
++#include <stdbool.h>
++#include "ppu.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Start a field. True: capture mode (call ppu_lineBegin + ppu_mt_capture
++ * instead of ppu_runLine). Takes a full snapshot of `ppu` for the decline
++ * path. */
++bool ppu_mt_begin(Ppu *ppu);
++void ppu_mt_capture(const Ppu *ppu, int line);
++/* Draw lines first..last. False: declined, nothing drawn; restore with
++ * ppu_mt_restore and render serially. */
++bool ppu_mt_finish(Ppu *ppu, int first, int last);
++void ppu_mt_restore(Ppu *ppu);
++
++/* Pipelined raster: with it on, ppu_mt_finish leaves the field drawing on
++ * the workers and returns at once (ppu_mt_pending is then true); the host
++ * runs the next guest frame meanwhile and calls ppu_mt_join -- which also
++ * merges the sticky STAT77 flags into `ppu` -- before it reads the pixels or
++ * starts the next raster. The workers read only their own PPU copies and
++ * the captured line states, never the machine. */
++void ppu_mt_set_pipeline(bool on);
++bool ppu_mt_pending(void);
++void ppu_mt_join(Ppu *ppu);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/runner/src/snes/snes.c b/runner/src/snes/snes.c
+index 5c03cfe..f9586b9 100644
+--- a/runner/src/snes/snes.c
++++ b/runner/src/snes/snes.c
+@@ -115,10 +115,10 @@ void snes_free(Snes* snes) {
+ 
+ /* RTLS v5 and earlier serialized beamMasterLast between vPos and
+  * apuCatchupCycles (+8 bytes). v6+ keeps it host-only (before hPos). */
+-static uint32_t s_saveload_version = 10;
++static uint32_t s_saveload_version = 11;
+ 
+ void snes_saveload_set_version(uint32_t version) {
+-  s_saveload_version = version ? version : 10;
++  s_saveload_version = version ? version : 11;
+ }
+ 
+ uint32_t snes_saveload_get_version(void) { return s_saveload_version; }
+diff --git a/runner/src/snes/ws_shadow.c b/runner/src/snes/ws_shadow.c
+index 302acd0..58850f7 100644
+--- a/runner/src/snes/ws_shadow.c
++++ b/runner/src/snes/ws_shadow.c
+@@ -958,6 +958,18 @@ static int EstimateOccMassDy(const uint8_t *prev_occ, int prev_cols,
+   return best_dy > 1 ? 1 : best_dy < -1 ? -1 : best_dy;
+ }
+ 
++/* Widescreen off: no layer may consult the store. `active` is otherwise
++ * only refreshed by WsShadowFrame, which the off path never calls, so a
++ * frame that ran with widescreen on (the boot default, before the saved
++ * setting is applied) left every BG tile fetch paying for a shadow lookup
++ * for the rest of the session. */
++void WsShadowDeactivate(void) {
++  for (int i = 0; i < kLayers; i++) {
++    s_layers[i].active = false;
++    s_layers[i].registered = false;
++  }
++}
++
+ void WsShadowFrame(const struct Ppu *ppu) {
+   for (int i = 0; i < kLayers; i++) {
+     WsShadowLayer *layer = &s_layers[i];
+@@ -1271,11 +1283,27 @@ static uint8_t FoldRowPeriod(WsShadowLayer *layer, int row, int natCol) {
+   return period;
+ }
+ 
++/* A port's own source for margin tiles (see WsShadowSetMarginProvider). */
++static WsMarginTileFn s_margin_fn;
++static uint8_t s_margin_mask;
++
++void WsShadowSetMarginProvider(WsMarginTileFn fn, uint8_t layer_mask) {
++  s_margin_fn = fn;
++  s_margin_mask = fn ? layer_mask : 0;
++}
++
+ uint16_t WsShadowTile(int layerIndex, int screenX, uint32_t wrappedY,
+                       uint16_t hScroll, uint16_t mapWordAdr,
+                       uint16_t realTile) {
+   if (layerIndex < 0 || layerIndex >= kLayers)
+     return realTile;
++  if ((s_margin_mask >> layerIndex) & 1) {
++    /* A whole chunk outside the native 256 columns; a chunk straddling an
++     * edge keeps the renderer's own tile, as below. */
++    if (screenX + 8 <= 0 || screenX >= 256)
++      return s_margin_fn(layerIndex, screenX, hScroll, mapWordAdr, realTile);
++    return realTile;
++  }
+   WsShadowLayer *layer = &s_layers[layerIndex];
+   /*
+    * The 8x8 background renderers call once per tile chunk. A chunk that
+@@ -1365,6 +1393,8 @@ uint16_t WsShadowTile(int layerIndex, int screenX, uint32_t wrappedY,
+ }
+ 
+ bool WsShadowLayerActive(int layerIndex) {
++  if (layerIndex >= 0 && layerIndex < kLayers && ((s_margin_mask >> layerIndex) & 1))
++    return true;
+   return layerIndex >= 0 && layerIndex < kLayers &&
+          s_layers[layerIndex].active &&
+          (s_layers[layerIndex].fold || s_layers[layerIndex].entries);
+diff --git a/runner/src/snes/ws_shadow.h b/runner/src/snes/ws_shadow.h
+index 5b44a4d..0a556eb 100644
+--- a/runner/src/snes/ws_shadow.h
++++ b/runner/src/snes/ws_shadow.h
+@@ -14,6 +14,7 @@ enum {
+ };
+ 
+ void WsShadowReset(void);
++void WsShadowDeactivate(void);
+ 
+ /* True world-space camera origin for shadow keys (tile capture / margins).
+  * For games where PPU scroll == camera (SMW-style), pass hScroll/vScroll.
+@@ -179,6 +180,18 @@ uint16_t WsShadowTile(int layer, int screenX, uint32_t wrappedY,
+                       uint16_t realTile);
+ bool WsShadowLayerActive(int layer);
+ 
++/* A port that can compute its own off-screen tiles (from the level map,
++ * say) serves the margins itself: for BG layers in layer_mask, every tile
++ * chunk wholly outside the native 256 columns is asked of fn, with its
++ * screen x, the line's scroll, the tilemap word address the renderer would
++ * have read and the tile found there (the address alone repeats every 512
++ * px, which a margin wider than ~128 px exceeds). Takes precedence over the history store for those layers. Called
++ * from the raster, possibly on several threads: fn must only read. NULL or
++ * a zero mask turns it off. */
++typedef uint16_t (*WsMarginTileFn)(int layer, int screenX, uint16_t hScroll,
++                                   uint16_t mapWordAdr, uint16_t realTile);
++void WsShadowSetMarginProvider(WsMarginTileFn fn, uint8_t layer_mask);
++
+ /* Latched world/scroll origins for margin pixel-phase (must match tile keys). */
+ uint32_t WsShadowWorldX(int layer);
+ uint32_t WsShadowWorldY(int layer);
+diff --git a/runner/src/snes_savestate_menu.c b/runner/src/snes_savestate_menu.c
+index bf4ae1a..3faef11 100644
+--- a/runner/src/snes_savestate_menu.c
++++ b/runner/src/snes_savestate_menu.c
+@@ -93,6 +93,12 @@ static int s_thumbs_scanned;
+  * thumbnail of whatever slot is saved next. */
+ static uint32_t s_live_thumb[SSM_THUMB_W * SSM_THUMB_H];
+ static int s_have_live_thumb;
++/* The latest frame, sampled only when a save needs it: sampling all 128x112
++ * pixels (two divides each) every frame was ~1% of a frame on a Cortex-A55,
++ * for a picture used once per save. The buffer is the PPU's own render
++ * target, which holds the last completed frame until the next raster. */
++static const uint32_t *s_pending_fb;
++static int s_pending_w, s_pending_h;
+ static SnesSavestateComposeFn s_compose;
+ static void sample_thumb(const uint32_t *fb, int w, int h);
+ 
+@@ -387,6 +393,7 @@ static int write_slot(int slot)
+ #endif
+     if (!saved)
+         return 0;
++    if (s_pending_fb) sample_thumb(s_pending_fb, s_pending_w, s_pending_h);
+     /* The game is paused on the saved frame, so a title-composed picture of
+      * it (what the player sees, partner included) beats the raw PPU frame. */
+     if (s_compose) {
+@@ -398,6 +405,7 @@ static int write_slot(int slot)
+     }
+     if (s_have_live_thumb)
+         write_thumb(slot, s_live_thumb);
++    s_pending_fb = NULL;
+     refresh_thumbs();
+     return 1;
+ }
+@@ -667,7 +675,10 @@ void snes_savestate_menu_note_frame(const uint32_t *fb, int w, int h)
+     if (!fb || w <= 0 || h <= 0 ||
+         (s_open && !(snes_netplay_active() && !snes_netplay_menu_ready())))
+         return;
+-    sample_thumb(fb, w, h);
++    s_pending_fb = fb;
++    s_pending_w = w;
++    s_pending_h = h;
++    s_have_live_thumb = 1;
+ }
+ 
+ static void sample_thumb(const uint32_t *fb, int w, int h)

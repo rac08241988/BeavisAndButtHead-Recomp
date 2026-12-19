@@ -28,6 +28,8 @@ extern DcRenderAspect g_dc_aspect;
 
 /* Reset mod-owned state (runtime reset callback / mod disabled). */
 void DcWidescreenReset(void);
+/* A save state replaced VRAM: forget which margin columns are in place. */
+void DcWidescreenStateLoaded(void);
 
 /* Publish this frame's policies. Called from begin_sim_frame. */
 void DcWidescreenConfigureFrame(void);
@@ -55,6 +57,8 @@ int DcWsLiveMargin(void);
  * feature the Mods screen edits, applied live. src/mods/dc_widescreen_plugin.c */
 int DcWidescreenSetting_Get(void);
 int DcWidescreenSetting_Set(int index);
+const char *DcWidescreenSetting_Name(int index);
+int DcWidescreenSetting_Parse(const char *v);
 
 #ifdef __cplusplus
 }

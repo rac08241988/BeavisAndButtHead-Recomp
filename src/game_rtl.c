@@ -32,6 +32,7 @@
  * title-specific drivers.
  */
 
+#include "dc_widescreen.h"
 #include "game_rtl.h"
 
 #include "beam_frame_driver.h"
@@ -70,6 +71,7 @@ static void GameStateLoadExtra(struct SaveLoadInfo *sli, uint32_t version)
 static void GameStateLoaded(uint32_t version)
 {
     (void)version;
+    DcWidescreenStateLoaded();
     uint32_t resume;
     bool had_exec = s_exec_state_loaded;
     s_exec_state_loaded = false;
