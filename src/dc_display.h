@@ -26,6 +26,8 @@ typedef enum DcRenderAspect {
     DC_ASPECT_16_9,
     DC_ASPECT_21_9,
     DC_ASPECT_32_9,
+    DC_ASPECT_16_10,
+    DC_ASPECT_48_9,
 } DcRenderAspect;
 
 enum {

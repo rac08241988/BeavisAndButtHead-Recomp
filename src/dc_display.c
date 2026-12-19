@@ -33,6 +33,10 @@ static double DcAspectTarget(DcRenderAspect aspect, int width, int height) {
         return 21.0 / 9.0;
     case DC_ASPECT_32_9:
         return 32.0 / 9.0;
+    case DC_ASPECT_16_10:
+        return 16.0 / 10.0;
+    case DC_ASPECT_48_9:
+        return 48.0 / 9.0;
     default:
         /* Adaptive: follow the drawable, falling back to 16:9 before a window
          * exists. The helper below still clamps to the 4:3 floor and the
@@ -78,7 +82,9 @@ void DcDisplay_ComputeViewport(int source_width, int source_height,
      * SNES field itself stays ~16:9 x 224; this only caps the window blit.
      * Used by desktop and by the Switch merge of this same module. */
     if (viewport && DcDisplay_IsWidescreenEnabled()) {
-        const int max_w = 1920, max_h = 1080;
+        /* 1080 lines; the width follows the aspect (an ultrawide picture
+         * capped at 1920 wide would shrink to a strip). */
+        const int max_w = 5760, max_h = 1080;
         if (viewport->width > max_w || viewport->height > max_h) {
             double sx = (double)max_w / (double)viewport->width;
             double sy = (double)max_h / (double)viewport->height;

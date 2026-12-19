@@ -27,6 +27,7 @@
 #if defined(RECOMP_LAUNCHER)
 #include "recomp_launcher.h"
 #endif
+#include "snes_osd.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,7 +46,13 @@ void RtlSaveSlotPath(int slot, char *buf, size_t buflen);
 
 static const char *const kMotionLabels[] = {"Off", "Interpolate", "Low-latency"};
 static const char *const kMotionKeys[] = {"off", "interpolate", "lowlatency"};
-static const char *const kWidescreenLabels[] = {"Off", "16:9"};
+static const char *const kWidescreenLabels[] = {"Off", "16:10", "16:9", "21:9", "32:9", "48:9"};
+enum { kWidescreenCount = 6 };
+/* System > CPU overclock (src/dc_overclock.c). */
+static const char *const kOverclockLabels[] = {"Off", "150%", "200%"};
+static const char *const kOverclockKeys[] = {"off", "150", "200"};
+static const int kOverclockPercent[] = {100, 150, 200};
+void DcOverclockSet(int percent);
 static const char *const kVsyncLabels[] = {"On", "Off", "Adaptive"};
 static const int kVsyncValues[] = {1, 2, 3}; /* RECOMP_LAUNCHER_VSYNC_* */
 static const char *const kFullscreenLabels[] = {"Windowed", "Borderless", "Exclusive"};
@@ -167,10 +174,38 @@ static int find_id(const char *want) {
 /* ---- dc_options.ini ------------------------------------------------------ */
 
 static int g_slot = 1;
+static int g_cheat_health;   /* Cheats > Infinite health */
+static int g_cheat_lives;    /* Cheats > 99 lives */
+static int g_cheat_nohit;    /* Cheats > No enemy hits */
+static int g_swap_xy;        /* Controls > Swap X/Y */
+/* Cheats > Go to stage: the game's stage numbers ($07F2, what the TV menu
+ * and the passwords set) and each stage's first area ($00:B7F8). */
+static const struct { const char *key, *name; uint8_t stage, area; } kStages[] = {
+  {"cheats.stage1", "Streets of Highland", 1, 0x00},
+  {"cheats.stage0", "Highland High School", 0, 0x11},
+  {"cheats.stage2", "Highland Hospital", 2, 0x05},
+  {"cheats.stage3", "Turbo Mall 2000", 3, 0x20},
+  {"cheats.stage4", "GWAR Concert", 4, 0x1C},
+};
+static int g_stage_pending = -1;   /* index into kStages */
+static int g_stage_wait;
+static int g_overclock = 2;  /* index into kOverclockLabels; default 200% */
 
+/* Triggers: L2 runs (the game's X), R2 swaps the active character (its
+ * Select). Controls order: Up Down Left Right Select Start A B X Y L R. With
+ * Swap X/Y on, L2 sends Y so that after the swap it still runs. */
+static void apply_triggers(void) { ConfigSetTriggerDefaults(g_swap_xy ? 9 : 8, 4); }
+
+/* Written to a temporary file and renamed over the old one: an options
+ * file that cannot be written in place (a read-only copy, say) used to make
+ * every save fail silently, so each start reverted to that old copy. */
+#define DC_OPTIONS_TMP DC_OPTIONS_FILE ".tmp"
 static void save_choice(void) {
-  FILE *f = fopen(DC_OPTIONS_FILE, "w");
-  if (!f) return;
+  FILE *f = fopen(DC_OPTIONS_TMP, "w");
+  if (!f) {
+    fprintf(stderr, "dc_options: cannot write %s\n", DC_OPTIONS_TMP);
+    return;
+  }
   fprintf(f, "# Written by the in-game options menu (F12 or Escape / gamepad Guide). Edit there.\n");
   fprintf(f, "# ShaderPreset: slang/<preset below shaders/slang/libretro/presets> or\n");
   fprintf(f, "# glsl/<preset below shaders/presets>, without the extension (empty = off)\n");
@@ -179,9 +214,30 @@ static void save_choice(void) {
   fprintf(f, "MotionMode = %s\n", kMotionKeys[DcInterp_GetMode()]);
   fprintf(f, "# StateSlot: the slot Save State / Load State use (1-%d)\n", DC_STATE_SLOTS);
   fprintf(f, "StateSlot = %d\n", g_slot);
-  fprintf(f, "# Widescreen: off | 16:9 (default off keeps 4:3 with side art)\n");
-  fprintf(f, "Widescreen = %s\n", DcDisplay_IsWidescreenEnabled() ? "16:9" : "off");
-  fclose(f);
+  fprintf(f, "# Widescreen: off | 16:10 | 16:9 | 21:9 | 32:9 | 48:9 (first run: 16:9)\n");
+  fprintf(f, "Widescreen = %s\n", DcWidescreenSetting_Name(DcWidescreenSetting_Get()));
+  fprintf(f, "# InfiniteHealth: on | off (Cheats tab: energy refills, hits never kill)\n");
+  fprintf(f, "InfiniteHealth = %s\n", g_cheat_health ? "on" : "off");
+  fprintf(f, "# NoEnemyHits / Lives99: on | off (Cheats tab)\n");
+  fprintf(f, "NoEnemyHits = %s\n", g_cheat_nohit ? "on" : "off");
+  fprintf(f, "Lives99 = %s\n", g_cheat_lives ? "on" : "off");
+  fprintf(f, "# CpuOverclock: off | 150 | 200 (removes the game's slowdown in busy scenes)\n");
+  fprintf(f, "CpuOverclock = %s\n", kOverclockKeys[g_overclock]);
+  fprintf(f, "# SwapXY: on | off (Controls tab: the X and Y buttons trade jobs)\n");
+  fprintf(f, "SwapXY = %s\n", g_swap_xy ? "on" : "off");
+  if (fclose(f) != 0) {
+    remove(DC_OPTIONS_TMP);
+    fprintf(stderr, "dc_options: writing %s failed\n", DC_OPTIONS_TMP);
+    return;
+  }
+  /* Windows' rename does not replace an existing file. */
+  if (rename(DC_OPTIONS_TMP, DC_OPTIONS_FILE) != 0) {
+    remove(DC_OPTIONS_FILE);
+    if (rename(DC_OPTIONS_TMP, DC_OPTIONS_FILE) != 0) {
+      fprintf(stderr, "dc_options: cannot replace %s\n", DC_OPTIONS_FILE);
+      remove(DC_OPTIONS_TMP);
+    }
+  }
 }
 
 static bool read_key(const char *key, char *out, size_t cap) {
@@ -218,16 +274,33 @@ static void load_saved(void) {
   const char *env = getenv("DC_MOTION"); /* test override */
   if (env && parse_motion(env) >= 0) m = parse_motion(env);
   if (m >= 0) DcInterp_SetMode((DcMotionMode)m);
-  if (read_key("Widescreen", v, sizeof(v))) {
-    if (strcmp(v, "16:9") == 0 || strcmp(v, "on") == 0 || strcmp(v, "1") == 0)
-      DcWidescreenSetting_Set(1);
-    else
-      DcWidescreenSetting_Set(0);
-  }
+  if (read_key("Widescreen", v, sizeof(v)))
+    DcWidescreenSetting_Set(DcWidescreenSetting_Parse(v));
   if (read_key("StateSlot", v, sizeof(v))) {
     int s = atoi(v);
     if (s >= 1 && s <= DC_STATE_SLOTS) g_slot = s;
   }
+  if (read_key("CpuOverclock", v, sizeof(v))) {
+    for (int k = 0; k < 3; k++)
+      if (strcmp(v, kOverclockKeys[k]) == 0) g_overclock = k;
+  }
+  DcOverclockSet(kOverclockPercent[g_overclock]);
+  if (read_key("InfiniteHealth", v, sizeof(v)))
+    g_cheat_health = strcmp(v, "on") == 0 || strcmp(v, "1") == 0 || strcmp(v, "true") == 0;
+  env = getenv("DC_CHEAT_HEALTH"); /* test override */
+  if (env && *env) g_cheat_health = *env != '0';
+  if (read_key("Lives99", v, sizeof(v)))
+    g_cheat_lives = strcmp(v, "on") == 0 || strcmp(v, "1") == 0;
+  env = getenv("DC_CHEAT_LIVES"); /* test override */
+  if (env && *env) g_cheat_lives = *env != '0';
+  if (read_key("NoEnemyHits", v, sizeof(v)))
+    g_cheat_nohit = strcmp(v, "on") == 0 || strcmp(v, "1") == 0;
+  env = getenv("DC_CHEAT_NOHIT"); /* test override */
+  if (env && *env) g_cheat_nohit = *env != '0';
+  if (read_key("SwapXY", v, sizeof(v)))
+    g_swap_xy = strcmp(v, "on") == 0 || strcmp(v, "1") == 0;
+  env = getenv("DC_SWAP_XY"); /* test override */
+  if (env && *env) g_swap_xy = *env != '0';
   v[0] = 0;
   env = getenv("DC_SHADER_PRESET"); /* test override */
   if (env) snprintf(v, sizeof(v), "%s", env);
@@ -426,9 +499,17 @@ static void poll_shader(void) {
 
 /* ---- rows ---------------------------------------------------------------- */
 
-enum { T_VIDEO, T_DISPLAY, T_AUDIO, T_CONTROLS, T_SHADERS, T_SYSTEM, T_COUNT };
-static const char *const kTabNames[T_COUNT] = {"Video", "Display", "Audio", "Controls",
-                                               "Shaders", "System"};
+/* System first (the tab Select opens), then Video and Cheats. Display and
+ * Audio only have rows in the launcher build. */
+#if defined(RECOMP_LAUNCHER)
+enum { T_SYSTEM, T_VIDEO, T_CHEATS, T_CONTROLS, T_SHADERS, T_DISPLAY, T_AUDIO, T_COUNT };
+static const char *const kTabNames[T_COUNT] = {"System", "Video", "Cheats", "Controls",
+                                               "Shaders", "Display", "Audio"};
+#else
+enum { T_SYSTEM, T_VIDEO, T_CHEATS, T_CONTROLS, T_SHADERS, T_COUNT };
+static const char *const kTabNames[T_COUNT] = {"System", "Video", "Cheats", "Controls",
+                                               "Shaders"};
+#endif
 typedef enum { R_PICK, R_TOGGLE, R_SLIDER, R_ACTION, R_SHADER, R_NOTE } RowType;
 typedef struct Row {
   const char *key, *label, *desc;
@@ -487,14 +568,14 @@ static void build_rows(void) {
           "rate, immediate below.", R_PICK);
   pick(r, kVsyncLabels, 3, kVsyncValues, 1);
 #endif
+  r = row("graphics.widescreen", T_VIDEO, "Widescreen & Ultrawide",
+          "Off keeps the 4:3 picture with side art. 16:10 to 48:9 show extra "
+          "stage beside the original view (16:9 is the default); menus and "
+          "cutscenes keep black side bars. Output is capped at 1080 lines.", R_PICK);
+  pick(r, kWidescreenLabels, kWidescreenCount, NULL, 0);
   r = row("graphics.motion", T_VIDEO, "120Hz motion",
           "120 Hz output with 60 Hz game logic. Needs a 100 Hz+ display.", R_PICK);
   pick(r, kMotionLabels, 3, NULL, 0);
-  r = row("graphics.widescreen", T_VIDEO, "Widescreen",
-          "Off (default) keeps the 4:3 picture with side art. 16:9 shows extra "
-          "stage beside the original view; scenes whose edges would glitch stay "
-          "on side art. Output is capped at 1080p and 60 fps.", R_PICK);
-  pick(r, kWidescreenLabels, 2, NULL, 0);
 #if defined(RECOMP_LAUNCHER)
   row("video.frame_blend", T_VIDEO, "Frame blend",
       "Blend consecutive frames (flicker transparency).", R_TOGGLE);
@@ -522,6 +603,8 @@ static void build_rows(void) {
           "How far the stick moves before it counts.", R_SLIDER);
   r->min = 0; r->max = 50; r->step = 5; r->unit = "%";
 #endif
+  row("controls.swapxy", T_CONTROLS, "Swap X/Y buttons",
+      "The X and Y buttons trade jobs, for both players.", R_TOGGLE);
   row("controls.background", T_CONTROLS, "Background input",
       "Off: controller input is ignored while the window is not focused.", R_TOGGLE);
 #if defined(RECOMP_LAUNCHER)
@@ -532,6 +615,22 @@ static void build_rows(void) {
       "Choose a preset: it previews live behind this panel, Apply keeps it.", R_SHADER);
   row(NULL, T_SHADERS, "Shaders only work on the Vulkan and OpenGL renderers.",
       NULL, R_NOTE);
+  row("cheats.health", T_CHEATS, "Infinite health",
+      "Invincibility: energy refills every frame, so hits never kill. Pits "
+      "and timers still can.", R_TOGGLE);
+  row("cheats.nohit", T_CHEATS, "No enemy hits",
+      "Enemy attacks pass through you: no damage, no knock-back, no grabs.", R_TOGGLE);
+  row("cheats.lives", T_CHEATS, "99 lives",
+      "99 lives. The HUD shows one digit, so it reads 9 until the last nine.", R_TOGGLE);
+  for (int k = 0; k < (int)(sizeof(kStages) / sizeof(kStages[0])); k++)
+    row(kStages[k].key, T_CHEATS, kStages[k].name,
+        "Go to the start of this stage now (as its password does). Works "
+        "during a stage, not on the title or TV menu.", R_ACTION);
+  r = row("system.overclock", T_SYSTEM, "CPU overclock",
+          "Gives the SNES CPU more time each frame so busy scenes no longer "
+          "slow down (more so with widescreen). Game speed is unchanged. Off "
+          "keeps the console's slowdown.", R_PICK);
+  pick(r, kOverclockLabels, 3, NULL, 0);
   r = row("system.slot", T_SYSTEM, "Save state slot", "The slot Save and Load use.", R_SLIDER);
   r->min = 1; r->max = DC_STATE_SLOTS; r->unit = "";
   row("system.save", T_SYSTEM, "Save state", "Save this moment to the selected slot.", R_ACTION);
@@ -552,6 +651,11 @@ static int read_value(const Row *r) {
   if (key_is(r, "graphics.shader_preset")) return g_current;
   if (key_is(r, "controls.background")) return snesrecomp_desktop_background_input();
   if (key_is(r, "system.slot")) return g_slot;
+  if (key_is(r, "cheats.health")) return g_cheat_health;
+  if (key_is(r, "cheats.nohit")) return g_cheat_nohit;
+  if (key_is(r, "controls.swapxy")) return g_swap_xy;
+  if (key_is(r, "cheats.lives")) return g_cheat_lives;
+  if (key_is(r, "system.overclock")) return g_overclock;
 #if defined(RECOMP_LAUNCHER)
   RecompLauncherCSettings *s = ls();
   if (key_is(r, "video.renderer")) return s->renderer;
@@ -621,6 +725,24 @@ static void apply_all(void) {
     } else if (key_is(r, "system.slot")) {
       g_slot = v;
       save_choice();
+    } else if (key_is(r, "system.overclock")) {
+      g_overclock = v;
+      DcOverclockSet(kOverclockPercent[v]);
+      save_choice();
+    } else if (key_is(r, "controls.swapxy")) {
+      g_swap_xy = v;
+      apply_triggers();
+      save_choice();
+    } else if (key_is(r, "cheats.nohit")) {
+      g_cheat_nohit = v;
+      save_choice();
+    } else if (key_is(r, "cheats.lives")) {
+      g_cheat_lives = v;
+      save_choice();
+    } else if (key_is(r, "cheats.health")) {
+      g_cheat_health = v;
+      save_choice();
+      fprintf(stderr, "[dc] cheat: infinite health %s\n", v ? "on" : "off");
     }
 #if defined(RECOMP_LAUNCHER)
     else {
@@ -693,6 +815,8 @@ static void open_menu(void) {
   if (g_open) return;
   g_open = true;
   g_list = false;
+  g_tab = T_SYSTEM;   /* Select opens on System */
+  g_focus = 0;
   g_confirm_row = -1;
   seed_rows();
   g_preview = g_current;
@@ -719,11 +843,31 @@ static int shader_row_index(void) {
   return -1;
 }
 
+extern uint8_t g_ram[0x20000];
+/* In a stage's main loop: an area is up (not the TV menu, area 6) with no
+ * area change pending ($0214 = $FF) and a game on (lives 1..9). */
+static bool stage_jump_possible(void) {
+  return g_ram[0x0212] != 0x06 && g_ram[0x0214] == 0xFF &&
+         g_ram[0x0226] >= 1 && g_ram[0x0226] <= 9;
+}
+
 static void run_action(Row *r) {
   char n[16];
   snprintf(n, sizeof(n), "%d", g_slot);
   int ri = (int)(r - g_rows);
   if (key_is(r, "system.resume")) { close_menu(true); return; }
+  for (int k = 0; k < (int)(sizeof(kStages) / sizeof(kStages[0])); k++) {
+    if (!key_is(r, kStages[k].key)) continue;
+    if (!stage_jump_possible()) {
+      status("Start a stage first: the jump works during gameplay%s%s", "", "");
+      return;
+    }
+    g_stage_pending = k;
+    g_stage_wait = 0;
+    fprintf(stderr, "[dc] cheat: go to %s\n", kStages[k].name);
+    close_menu(true);
+    return;
+  }
   if (key_is(r, "system.save")) {
     snesrecomp_desktop_command(kKeys_Save + g_slot - 1);
     status("Saved state to slot %s%s", n, "");
@@ -1412,6 +1556,7 @@ void DcOptions_Init(void) {
 void DcOptions_AfterConfig(void) {
   DcOptions_Init();
   DcLibra_Install();
+  apply_triggers();
   /* The preset is chosen only in the in-game menu: config.ini's Shader key
    * (and the launcher) never decide it. */
   g_config.shader = NULL;
@@ -1473,8 +1618,40 @@ int DcOptions_OnKey(int key, int mod, int pressed, int repeat) {
 static int g_held = -1;
 static double g_held_next;
 
+/* L3 loads, R3 saves the Options menu's selected slot. With Select held
+ * they pass through untouched: Select+L3 is the launcher gesture and
+ * Select+R3 the rewind gesture, both read from the pad's held set. */
+static int quick_state_button(int b, int pressed) {
+  static int s_select_down, s_consumed_l3, s_consumed_r3;
+  if (b == SDL_CONTROLLER_BUTTON_BACK) { s_select_down = pressed; return 0; }
+  if (b != SDL_CONTROLLER_BUTTON_LEFTSTICK && b != SDL_CONTROLLER_BUTTON_RIGHTSTICK)
+    return 0;
+  int *consumed = b == SDL_CONTROLLER_BUTTON_LEFTSTICK ? &s_consumed_l3 : &s_consumed_r3;
+  if (!pressed) { int c = *consumed; *consumed = 0; return c; }
+  if (s_select_down || g_open) return 0;
+  *consumed = 1;
+  if (b == SDL_CONTROLLER_BUTTON_RIGHTSTICK) {
+    snesrecomp_desktop_command(kKeys_Save + g_slot - 1);
+    snes_osd_push_slot_saved(g_slot);
+    fprintf(stderr, "[dc] R3: saved state slot %d\n", g_slot);
+  } else {
+    char path[512];
+    struct stat st;
+    RtlSaveSlotPath(g_slot - 1, path, sizeof(path));
+    if (stat(path, &st) != 0) {
+      snes_osd_push_slot_empty(g_slot);
+      return 1;
+    }
+    snesrecomp_desktop_command(kKeys_Load + g_slot - 1);
+    snes_osd_push_slot_loaded(g_slot);
+    fprintf(stderr, "[dc] L3: loaded state slot %d\n", g_slot);
+  }
+  return 1;
+}
+
 int DcOptions_OnGamepadButton(int b, int pressed) {
   DcOptions_Init();
+  if (quick_state_button(b, pressed)) return 1;
   if (b == SDL_CONTROLLER_BUTTON_GUIDE) {
     if (pressed) { g_last_pad = 1; if (g_open) close_menu(true); else open_menu(); }
     return 1;
@@ -1514,7 +1691,91 @@ static long g_close_after = -1;
 static long g_modal_presents;
 static const char *g_test_keys;
 
+/* Infinite health. Energy is one byte at $7E:0222 (BCD under SED, full =
+ * $0B), its cap at $7E:07E4 -- the game stores $0B to both on a new life
+ * ($00:8366). Every hit goes through $02:DF97 (A = damage, 1-2 from the
+ * enemy table), which subtracts and the game treats a negative result as
+ * death (BMI after LDA $0222). Topping it back to the cap before each
+ * frame means no hit ever brings it from full to below zero. A negative
+ * value (already dying) or a cap that is not a plausible energy maximum
+ * (not in play) is left alone. Runs between frames, when the guest is
+ * parked, so the write never races the CPU. */
+extern uint8_t g_ram[0x20000];
+static void cheat_health_apply(void) {
+  if (!g_cheat_health) return;
+  const uint8_t cap = g_ram[0x07E4];
+  const uint8_t v = g_ram[0x0222];
+  if (cap == 0 || cap > 0x20 || (v & 0x80)) return;
+  if (v < cap) g_ram[0x0222] = cap;
+}
+
+/* Cheats > 99 lives. The lives counter ($0226) is drawn as one HUD digit,
+ * so the game's own counter is kept topped up to 9 from a reserve the host
+ * holds: 99 lives in all, the HUD reading 9 until the last nine. A counter
+ * that rises on its own (a new game, a continue) starts a fresh 99. */
+static int s_lives_reserve = -1;
+static uint8_t s_lives_last;
+static void cheat_lives_apply(void) {
+  uint8_t v = g_ram[0x0226];
+  if (!g_cheat_lives) { s_lives_reserve = -1; s_lives_last = v; return; }
+  if (v < 1 || v > 9) { s_lives_last = v; return; }   /* not in a game */
+  if (s_lives_reserve < 0 || v > s_lives_last) s_lives_reserve = 99 - 9;  /* fresh 99 */
+  if (v < 9 && s_lives_reserve > 0) {
+    int add = 9 - v;
+    if (add > s_lives_reserve) add = s_lives_reserve;
+    s_lives_reserve -= add;
+    v = (uint8_t)(v + add);
+    g_ram[0x0226] = v;
+  }
+  s_lives_last = v;
+}
+
+/* Cheats > No enemy hits: each player's post-hit invulnerability timer
+ * ($1A78/$1A79; a hit sets it to 28 and the game ignores hits -- damage,
+ * knock-back, grabs -- while it runs) is held, without its blinking. */
+static void cheat_nohit_apply(void) {
+  if (!g_cheat_nohit) return;
+  static int val = -1;
+  if (val < 0) { const char *e = getenv("DC_TEST_INVULN"); val = e && *e ? atoi(e) : 2; }
+  for (int p = 0; p < 2; p++) {
+    if (g_ram[0x1A78 + p] < val) g_ram[0x1A78 + p] = (uint8_t)val;
+    /* The timer also blinks the player ($02:CD47 increments $18C6,X each
+     * frame and skips the draw on odd counts): odd now, even when drawn. */
+    g_ram[0x18C6 + p] = 1;
+  }
+}
+
+/* The area change the stage's main loop takes ($00:8260): a non-negative
+ * $0214 names the next area; $0761 (the area the stage began in) is set to
+ * the same so the change is not taken for clearing the stage. Re-asserted
+ * each frame until the area is up (a load or a card in between resets
+ * $0214), for at most 10 s. */
+static void cheat_stage_apply(void) {
+  static int test = -2;   /* DC_TEST_STAGE=<0..4>: queue that jump once a stage runs */
+  if (test == -2) { const char *e = getenv("DC_TEST_STAGE"); test = e && *e ? atoi(e) : -1; }
+  if (test >= 0 && test < (int)(sizeof(kStages) / sizeof(kStages[0])) && stage_jump_possible()) {
+    g_stage_pending = test;
+    g_stage_wait = 0;
+    test = -1;
+  }
+  if (g_stage_pending < 0) return;
+  const int k = g_stage_pending;
+  if (g_ram[0x0212] == kStages[k].area && g_ram[0x07F2] == kStages[k].stage && g_stage_wait > 0) {
+    g_stage_pending = -1;
+    return;
+  }
+  if (++g_stage_wait > 600) { g_stage_pending = -1; return; }
+  if (!stage_jump_possible()) return;
+  g_ram[0x07F2] = kStages[k].stage;
+  g_ram[0x0761] = kStages[k].area;
+  g_ram[0x0214] = kStages[k].area;
+}
+
 void DcOptions_OnSimFrame(unsigned number) {
+  cheat_stage_apply();
+  cheat_health_apply();
+  cheat_nohit_apply();
+  cheat_lives_apply();
   /* Mod plugin activation runs after AfterConfig and resets widescreen to
    * Off (the preloaded package defaults to disabled). Re-apply the value
    * saved in dc_options.ini once the first sim frame starts so Options >
@@ -1523,12 +1784,10 @@ void DcOptions_OnSimFrame(unsigned number) {
   if (!ws_reapplied) {
     char v[64];
     ws_reapplied = 1;
-    if (read_key("Widescreen", v, sizeof(v))) {
-      if (strcmp(v, "16:9") == 0 || strcmp(v, "on") == 0 || strcmp(v, "1") == 0)
-        DcWidescreenSetting_Set(1);
-      else
-        DcWidescreenSetting_Set(0);
-    }
+    /* First run (no saved choice): 16:9. */
+    DcWidescreenSetting_Set(read_key("Widescreen", v, sizeof(v))
+                                ? DcWidescreenSetting_Parse(v)
+                                : DcWidescreenSetting_Parse("16:9"));
   }
   static long open_at = -2;
   if (open_at == -2) {
@@ -1625,4 +1884,15 @@ int DcOptions_DrawModalLayer(const SnesModalLayerView *v, SnesModalLayer *out) {
 void DcOptions_DrawModal(uint8_t *dst, size_t pitch, int w, int h) {
   (void)dst; (void)pitch; (void)w; (void)h;
   g_modal_presents++;
+}
+
+/* Controls > Swap X/Y: the runner's input word has Y at bit 1 and X at bit 9
+ * for player 1, the same 12 bits higher for player 2. */
+uint32_t DcOptions_FilterInput(uint32_t in) {
+  if (!g_swap_xy) return in;
+  const uint32_t y = 0x002u | (0x002u << 12), x = 0x200u | (0x200u << 12);
+  uint32_t out = in & ~(x | y);
+  out |= (in & y) << 8;   /* Y -> X */
+  out |= (in & x) >> 8;   /* X -> Y */
+  return out;
 }

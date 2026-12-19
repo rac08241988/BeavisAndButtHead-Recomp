@@ -47,6 +47,7 @@ add_executable(BeavisAndButtHeadSNESRecomp
     # docs/WIDESCREEN_PLAN.md and src/dc_widescreen.c.
     src/dc_display.c
     src/dc_widescreen.c
+    src/dc_overclock.c
     src/mods/dc_widescreen_plugin.c
     # In-game Options menu (F12): RetroArch shader presets + 120 Hz motion.
     src/dc_options.c
